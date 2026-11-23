@@ -304,9 +304,33 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       selection = option
       resetSelection = !preserve
     }
+    const groups = grouped()
     if (option) props.onMove?.(option)
+    // If onMove rebuilt the rows, their positions aren't available until layout.
+    if (groups !== grouped()) {
+      const current = selected()
+      if (current) scrollAfterLayout(center, current.value)
+      return
+    }
     scrollToSelection(center)
   }
+
+  // Scroll once the rows have been laid out, if the same option is still selected. Upstream waits for the
+  // renderer's next frame; this file already uses two animation frames for the same purpose (see above).
+  let layoutGeneration = 0
+  function scrollAfterLayout(center: boolean, value: T) {
+    const generation = ++layoutGeneration
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (generation !== layoutGeneration) return
+        if (!isDeepEqual(selected()?.value, value)) return
+        scrollToSelection(center)
+      })
+    })
+  }
+  onCleanup(() => {
+    layoutGeneration++
+  })
 
   function scrollToSelection(center: boolean) {
     if (!scroll) return
