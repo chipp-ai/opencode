@@ -106,6 +106,29 @@ export const Status = Schema.Union([
 ]).annotate({ identifier: "MCPStatus", discriminator: "status" })
 export type Status = Schema.Schema.Type<typeof Status>
 
+const TERMINATE_TIMEOUT = 1_000
+
+/**
+ * Close a client, first ending its streamable-HTTP session on the server (adapted from upstream
+ * 155bc7df75, #52414). `close()` only aborts the local streams, so without the DELETE the server
+ * keeps the session until it expires it; a long-lived host that reconnects or disposes instances
+ * (instance reloads, config changes) would leave one stale server session per cycle. Terminate
+ * runs before close because close aborts the signal the DELETE shares. Bounded to 1 s and never
+ * fails the close: a server that does not support termination answers 405, which is fine.
+ */
+export function closeMcpClient(client: MCPClient) {
+  return Effect.gen(function* () {
+    const transport = client.transport
+    if (transport instanceof StreamableHTTPClientTransport && transport.sessionId !== undefined) {
+      yield* Effect.tryPromise(() => withTimeout(transport.terminateSession(), TERMINATE_TIMEOUT)).pipe(
+        Effect.tapError((error) => Effect.logWarning("failed to terminate MCP session", { error: String(error) })),
+        Effect.ignore,
+      )
+    }
+    yield* Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
+  })
+}
+
 // Store transports for OAuth servers to allow finishing auth
 type TransportWithAuth = StreamableHTTPClientTransport | SSEClientTransport
 const pendingOAuthTransports = new Map<string, { transport: TransportWithAuth; provider?: McpOAuthPendingProvider }>()
@@ -547,7 +570,7 @@ const layer = Layer.effect(
                       } catch {}
                     }
                   }
-                  yield* Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
+                  yield* closeMcpClient(client)
                 }),
               { concurrency: "unbounded" },
             )
@@ -565,7 +588,7 @@ const layer = Layer.effect(
       delete s.defs[name]
       delete s.instructions[name]
       if (!client) return Effect.void
-      return Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
+      return closeMcpClient(client)
     }
 
     const storeClient = Effect.fnUntraced(function* (
@@ -584,7 +607,7 @@ const layer = Layer.effect(
       if (instructions) s.instructions[name] = instructions
       else delete s.instructions[name]
       watch(s, name, client, bridge, timeout)
-      if (previous) yield* Effect.tryPromise(() => previous.close()).pipe(Effect.ignore)
+      if (previous) yield* closeMcpClient(previous)
       return s.status[name]
     })
 

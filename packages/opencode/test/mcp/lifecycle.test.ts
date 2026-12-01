@@ -315,9 +315,13 @@ it.instance("disconnect removes protocol data and reconnect establishes a new se
     yield* mcp.disconnect("reconnect-server")
     expect((yield* mcp.status())["reconnect-server"]?.status).toBe("disabled")
     expect(Object.keys(yield* mcp.tools())).toEqual([])
+    // Closing now terminates the session first (DELETE, upstream #52414), which ends the server's
+    // stream itself; an abort of the stream is the other acceptable sign of a closed session.
     yield* pollWithTimeout(
-      Effect.sync(() => (server.state.aborted > 0 ? server.state.aborted : undefined)),
-      "disconnected HTTP session was not aborted",
+      Effect.sync(() =>
+        server.state.requests.includes("DELETE") || server.state.aborted > 0 ? true : undefined,
+      ),
+      "disconnected HTTP session was neither terminated nor aborted",
     )
 
     yield* Effect.promise(server.restart)
@@ -336,10 +340,11 @@ it.instance("add() closes the old protocol session when replacing a server", () 
     yield* mcp.add("replace-server", remote(second.url))
 
     yield* pollWithTimeout(
-      Effect.sync(() => (first.state.aborted > 0 ? first.state.aborted : undefined)),
-      "replaced HTTP session was not aborted",
+      Effect.sync(() => (first.state.requests.includes("DELETE") || first.state.aborted > 0 ? true : undefined)),
+      "replaced HTTP session was neither terminated nor aborted",
     )
     expect(second.state.aborted).toBe(0)
+    expect(second.state.requests).not.toContain("DELETE")
     expect(Object.keys(yield* mcp.tools())).toEqual(["replace-server_test_tool"])
   }),
 )
