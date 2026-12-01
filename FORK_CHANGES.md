@@ -18,6 +18,13 @@ A full re-base onto upstream is its own project: diff behavior and stored data f
 
 ## Implemented
 
+### Plugin tools are read live (2026-12-01)
+
+`ToolRegistry` copied each plugin's `tool` entries into instance state once, so a plugin that discovers tools at run time (a downstream product loads tools from project subfolders and reloads them when the agent writes a new one) could not add, replace or remove a tool without disposing the instance, which interrupts running sessions. `ToolRegistry.all()` now reads `tool` from every loaded plugin on each call, with the converted tool cached per id while the definition object is unchanged. Prompts resolve tools per model step, so a change applies from the next step. `{tool,tools}/` file tools are unchanged.
+
+- **Verified:** `test/tool/registry.test.ts` (16 pass; the new live-plugin test fails on the old registry). A downstream build ran a session where a tool file written mid-turn was offered and called on the next step.
+- **Where:** branch `chipp/live-plugin-tools`, commit `0711a6893f`. Not tagged yet.
+
 ### Opt-in tool-output caps and compaction loop guards (2026-11-21, 2026-11-22)
 
 Production sessions on a downstream build hit two failure shapes. Single tool results were hundreds of KB: a read with a 185 KB nested `CLAUDE.md` appended came to 240 KB, and a grep came to 143 KB. And automatic compaction looped: the trigger sat below the size a compacted session starts at, which gave 150 compactions in 45 minutes. Every setting below is opt-in, so with none set, behavior is the same as before.
