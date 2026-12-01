@@ -95,6 +95,20 @@ const withEmptyCodeMode = testEffect(
 )
 const withBrokenPlugin = testEffect(LayerNode.compile(root, [...replacements, [Plugin.node, brokenPluginLayer]]))
 
+// A plugin whose `tool` object changes after init, the way a plugin that discovers tools at run time
+// (and reloads them on request) behaves. The registry must read it live instead of snapshotting it.
+const livePluginTools: Record<string, any> = {}
+const livePluginLayer = Layer.succeed(
+  Plugin.Service,
+  Plugin.Service.of({
+    init: () => Effect.void,
+    trigger: ((_name: unknown, _input: unknown, output: unknown) =>
+      Effect.succeed(output)) as Plugin.Interface["trigger"],
+    list: () => Effect.succeed([{ tool: livePluginTools }]),
+  }),
+)
+const withLivePlugin = testEffect(LayerNode.compile(root, [...replacements, [Plugin.node, livePluginLayer]]))
+
 afterEach(async () => {
   await disposeAllInstances()
 })
@@ -269,6 +283,27 @@ describe("tool.registry", () => {
       const ids = yield* registry.ids()
       expect(ids).toContain("read")
       expect(ids).toContain("broken_plugin_tool")
+    }),
+  )
+
+  withLivePlugin.instance("reads plugin tools live, so entries added or removed after init apply", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      for (const key of Object.keys(livePluginTools)) delete livePluginTools[key]
+      expect(yield* registry.ids()).not.toContain("late_tool")
+
+      const first = { description: "v1", args: {}, execute: async () => "one" }
+      livePluginTools.late_tool = first
+      const added = (yield* registry.all()).find((tool) => tool.id === "late_tool")
+      expect(added?.description).toBe("v1")
+      // Same definition object: the converted tool is reused.
+      expect((yield* registry.all()).find((tool) => tool.id === "late_tool")).toBe(added)
+
+      livePluginTools.late_tool = { description: "v2", args: {}, execute: async () => "two" }
+      expect((yield* registry.all()).find((tool) => tool.id === "late_tool")?.description).toBe("v2")
+
+      delete livePluginTools.late_tool
+      expect(yield* registry.ids()).not.toContain("late_tool")
     }),
   )
 

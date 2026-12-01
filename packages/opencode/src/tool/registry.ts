@@ -69,7 +69,10 @@ type TaskDef = Tool.InferDef<typeof TaskTool>
 type ReadDef = Tool.InferDef<typeof ReadTool>
 
 type State = {
+  /** Tools from `{tool,tools}/*.{js,ts}` in the config directories, imported once per instance. */
   custom: Tool.Def[]
+  /** Converts a plugin's `tool` entry, reusing the previous conversion while the definition object is the same. */
+  pluginTool: (id: string, def: ToolDefinition) => Tool.Def
   builtin: Tool.Def[]
   task: TaskDef
   read: ReadDef
@@ -200,11 +203,17 @@ const layer = Layer.effect(
           }
         }
 
-        const plugins = yield* plugin.list()
-        for (const p of plugins) {
-          for (const [id, def] of Object.entries(p.tool ?? {})) {
-            custom.push(fromPlugin(id, def))
-          }
+        // Plugin tools are read from each plugin's `tool` object on every `all()` call (see below), not
+        // copied here, so a plugin that adds, replaces or removes entries after init changes the tool
+        // set from the next model step on, without disposing the instance. A step already running keeps
+        // the tools it resolved. The cache keeps the Zod to JSON Schema conversion to one per definition.
+        const converted = new Map<string, { def: ToolDefinition; tool: Tool.Def }>()
+        const pluginTool = (id: string, def: ToolDefinition) => {
+          const hit = converted.get(id)
+          if (hit && hit.def === def) return hit.tool
+          const tool = fromPlugin(id, def)
+          converted.set(id, { def, tool })
+          return tool
         }
 
         yield* config.get()
@@ -235,6 +244,7 @@ const layer = Layer.effect(
 
         return {
           custom,
+          pluginTool,
           builtin: [
             tool.invalid,
             ...(questionEnabled ? [tool.question] : []),
@@ -263,7 +273,10 @@ const layer = Layer.effect(
 
     const all: Interface["all"] = Effect.fn("ToolRegistry.all")(function* () {
       const s = yield* InstanceState.get(state)
-      return [...s.builtin, ...s.custom] as Tool.Def[]
+      const live = (yield* plugin.list()).flatMap((p) =>
+        Object.entries(p.tool ?? {}).map(([id, def]) => s.pluginTool(id, def)),
+      )
+      return [...s.builtin, ...s.custom, ...live] as Tool.Def[]
     })
 
     const ids: Interface["ids"] = Effect.fn("ToolRegistry.ids")(function* () {
