@@ -8,7 +8,7 @@ Each entry names the upstream gap it addresses, whether it originated as our own
 
 This fork is not rebased onto upstream wholesale. The 2026-11-13 review ([specs/upstream-sync-2026-11-13.md](specs/upstream-sync-2026-11-13.md)) found the upstream branch past our base carries the V2 cutover, package renames, a tool/plugin redesign and newer Effect APIs, so a merge that resolves text conflicts is not evidence that the result runs. Rechecked 2026-11-21: our merge base with upstream `dev` is still `2406400f0a` (just after `v1.18.32`), with 7,325 upstream commits since. Until a deliberate re-base project, upstream fixes come in selectively:
 
-1. `git fetch origin dev` (`origin` is upstream). List candidates with `git log --oneline $(git merge-base origin/dev chipp-ai/dev)..origin/dev -- <paths>` for the areas you care about, or from upstream's merged PRs.
+1. `git fetch upstream dev` (`upstream` is anomalyco/opencode; in a clone of this fork `origin` is chipp-ai, so add the remote first). List candidates with `git log --oneline $(git merge-base upstream/dev origin/dev)..upstream/dev -- <paths>` for the areas you care about, or from upstream's merged PRs.
 2. For each fix, check whether the code it touches exists here in the same shape. If it does, cherry-pick with `-x`; if not, adapt it and say so in the commit body with the upstream sha and PR number. Never pull dependency, package-scope or SDK changes in as incidental cleanup.
 3. Write a test that fails on our current code and passes with the fix. Run targeted tests and `bun typecheck` from the package directories with the pinned Bun (`packageManager` in `package.json`).
 4. Record each batch here (upstream sha compared, what was taken, what was deferred and why), one commit per fix, conventional commit messages.
@@ -18,12 +18,25 @@ A full re-base onto upstream is its own project: diff behavior and stored data f
 
 ## Implemented
 
+### Code Mode on by default, over MCP and local tools; MCP sessions terminated on close (2026-12-01)
+
+Upstream 2.0 ships Code Mode (`@opencode/codemode`, on by default for MCP servers): the model writes one script that calls tools and returns only what it needs, instead of one model step per tool call with every tool schema and intermediate result in context. Upstream's version lives in the 2.x `packages/core` and depends on Effect 4.1 and the `psychoscript` package, so it does not port to this tree. This fork already carried the earlier upstream interpreter (`packages/codemode`, progressive catalog with a 2,000-token signature budget plus `tools.$codemode.search`) and an `execute` tool for the legacy (V1) prompt loop, behind `OPENCODE_EXPERIMENTAL_CODE_MODE` and for MCP tools only. This change finishes that path instead of rebasing onto 2.x (see the decision below).
+
+- **On by default:** `OPENCODE_EXPERIMENTAL_CODE_MODE` now defaults to true; `=false` turns it off (the same shape as `OPENCODE_EXPERIMENTAL_V2_SESSION`).
+- **Local tools in the catalog:** `{tool,tools}/*.{ts,js}` files from the config directories and every plugin's live `tool` entries are offered as `tools.local.<id>` (`tools.local_tools.<id>` if an MCP server is named `local`). When `execute` is offered, those tools and MCP tools leave the model's direct tool list; built-in tools stay direct. `ToolRegistry.ids()`/`all()` still list everything. `execute` is offered when at least one MCP or local tool is visible to the agent; tools the agent's permission rules deny are left out of the catalog, the same rule as for MCP.
+- **Same executor:** a script's local tool call runs `tool.execute.before`, the tool's own `execute` with the `execute` call's session, message, agent, abort signal and `ask` (call id `<execute call>/<n>`), then `tool.execute.after`, exactly the steps `session/tools.ts` runs for a direct call. The child context's `metadata` is a no-op so a child cannot overwrite the running list of child calls on the `execute` part. MCP calls were already routed this way. Anything a tool or a plugin hook does server side (scope checks, approvals, audit) is unchanged.
+- **JSON results arrive parsed:** a local or MCP tool result whose whole text is a JSON object or array reaches the script as data, so it can read fields without `JSON.parse`; other text (including a truncated result with its notice) stays a string. The `execute` description says so.
+- **MCP sessions terminated on close (adapted from upstream `155bc7df75`, #52414):** `closeMcpClient` sends the streamable-HTTP `DELETE` (bounded to 1 s, failure ignored) before `close()` on disconnect, replace and instance disposal, so the server does not keep one stale session per reconnect.
+- **Not taken from 2.x:** upstream's per-server `codemode` config key and `McpCodeModeDefaultsPlugin`, the `fetch`/`path`/`Bun`/agent extensions, suspend/resume, and the psychoscript language. The V2 session runner does not offer `execute`.
+- **Why not rebase onto 2.x:** upstream `dev` is 7,912 commits past our base. `packages/opencode` no longer exists (split into `core`, `server`, `cli`); the HTTP API has no `/session/:id/prompt_async`, `/global/event` or the V1 message routes a downstream product drives; Bun moved to 1.4.4 and Effect to 4.1. Every embedding seam listed in this file would need to be rebuilt first.
+- **Verified:** Bun 1.3.14, `bun typecheck` clean. `test/tool/registry.test.ts`, `code-mode.test.ts`, `code-mode-integration.test.ts` (new tests: default on, local tools behind `execute`, hooks and call ids for a local call, a denied `ask` is catchable, a denied tool is not in the catalog); `test/mcp` 63 pass (new `terminate-session.test.ts`; two lifecycle tests now accept a terminated session as well as an aborted stream). Tool/session/plugin/MCP suites: 1,089 pass, 1 fail (`tool.write` file permissions, which fails the same way on unmodified `dev` under umask 0002).
+
 ### Plugin tools are read live (2026-12-01)
 
 `ToolRegistry` copied each plugin's `tool` entries into instance state once, so a plugin that discovers tools at run time (a downstream product loads tools from project subfolders and reloads them when the agent writes a new one) could not add, replace or remove a tool without disposing the instance, which interrupts running sessions. `ToolRegistry.all()` now reads `tool` from every loaded plugin on each call, with the converted tool cached per id while the definition object is unchanged. Prompts resolve tools per model step, so a change applies from the next step. `{tool,tools}/` file tools are unchanged.
 
 - **Verified:** `test/tool/registry.test.ts` (16 pass; the new live-plugin test fails on the old registry). A downstream build ran a session where a tool file written mid-turn was offered and called on the next step.
-- **Where:** branch `chipp/live-plugin-tools`, commit `0711a6893f`. Not tagged yet.
+- **Where:** commit `0711a6893f`, first tagged `v1.18.32-chipp.11`.
 
 ### Opt-in tool-output caps and compaction loop guards (2026-11-21, 2026-11-22)
 
