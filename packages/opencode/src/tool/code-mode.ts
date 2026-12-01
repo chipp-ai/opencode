@@ -8,10 +8,29 @@ import { Agent } from "@/agent/agent"
 import { Session } from "@/session/session"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
+import { ToolJsonSchema } from "./json-schema"
 
 export const CODE_MODE_TOOL = "execute"
 
-const DESCRIPTION = "Run a confined orchestration script with access to connected MCP tools."
+// Code Mode (fork, on by default since 2026-12-01; OPENCODE_EXPERIMENTAL_CODE_MODE=false turns it off).
+// The model writes ONE script that calls tools and returns only what it needs, instead of one
+// model step per tool call with every intermediate result in context. The catalog covers:
+//   * every connected MCP server's tools, as `tools.<server>.<tool>`, and
+//   * local tools: `{tool,tools}/*.{ts,js}` files in the config directories and tools that plugins
+//     register (for example a downstream plugin's per-project tool folders), as `tools.local.<id>`.
+// Those tools are then left out of the model's direct tool list (see ToolRegistry.tools), which is
+// where the context saving comes from. Every call a script makes runs through the SAME executor the
+// direct call would: the plugin `tool.execute.before/after` hooks, the permission `ask`, the MCP
+// client `callTool` or the local tool's own `execute`. So server-side scope checks, approvals and
+// audit behind a tool are unchanged; only who sequences the calls changes.
+const DESCRIPTION = [
+  "Run a confined orchestration script with access to connected MCP tools and local (custom and plugin) tools.",
+  "Prefer one script that does all the lookups and returns a short summary over many separate tool calls.",
+  "A tool result that is JSON text arrives already parsed (an object or array); other text arrives as a string.",
+].join("\n")
+
+/** Namespace for local tools in the Code Mode catalog (`tools.local.<id>`). */
+export const LOCAL_NAMESPACE = "local"
 
 export const Parameters = Schema.Struct({
   code: Schema.String.annotate({
@@ -30,10 +49,36 @@ type Attachment = NonNullable<Tool.ExecuteResult["attachments"]>[number]
 
 type CatalogEntry = {
   path: string
+  /** The flat tool id: the MCP catalog key (`<server>_<tool>`) or the local tool's id. */
   key: string
+  /** First path segment: the MCP server, or LOCAL_NAMESPACE. */
   server: string
+  /** Name inside that namespace. */
   local: string
-  tool: MCP.McpTool
+  description: string
+  input: SandboxTool.JsonSchema
+  output?: SandboxTool.JsonSchema
+  source: { type: "mcp"; tool: MCP.McpTool } | { type: "local"; tool: Tool.Def }
+}
+
+/** The namespace local tools use: LOCAL_NAMESPACE unless an MCP server already has that name. */
+function localNamespace(servers: readonly string[]) {
+  return servers.includes(LOCAL_NAMESPACE) ? `${LOCAL_NAMESPACE}_tools` : LOCAL_NAMESPACE
+}
+
+function localEntries(local: readonly Tool.Def[], servers: readonly string[]): CatalogEntry[] {
+  const namespace = localNamespace(servers)
+  return local
+    .toSorted((a, b) => a.id.localeCompare(b.id))
+    .map((tool) => ({
+      path: `${namespace}.${tool.id}`,
+      key: tool.id,
+      server: namespace,
+      local: tool.id,
+      description: tool.description ?? "",
+      input: ToolJsonSchema.fromTool(tool) as SandboxTool.JsonSchema,
+      source: { type: "local", tool },
+    }))
 }
 
 function groupByServer(mcpTools: Record<string, MCP.McpTool>, servers: readonly string[]): Map<string, CatalogEntry[]> {
@@ -43,25 +88,52 @@ function groupByServer(mcpTools: Record<string, MCP.McpTool>, servers: readonly 
     const server =
       byLongest.find((name) => key.startsWith(name + "_")) ?? (key.includes("_") ? key.slice(0, key.indexOf("_")) : key)
     const local = server && key.startsWith(server + "_") ? key.slice(server.length + 1) : key
+    const tool = mcpTools[key]!
     const entry: CatalogEntry = {
       path: `${server}.${local}`,
       key,
       server,
       local,
-      tool: mcpTools[key]!,
+      description: tool.def.description ?? "",
+      input: tool.def.inputSchema as SandboxTool.JsonSchema,
+      output: tool.def.outputSchema as SandboxTool.JsonSchema | undefined,
+      source: { type: "mcp", tool },
     }
     groups.set(server, [...(groups.get(server) ?? []), entry])
   }
   return groups
 }
 
-export function describeCatalog(mcpTools: Record<string, MCP.McpTool>, servers: readonly string[]): string {
+function catalogOf(mcpTools: Record<string, MCP.McpTool>, servers: readonly string[], local: readonly Tool.Def[]) {
+  return [...[...groupByServer(mcpTools, servers).values()].flat(), ...localEntries(local, servers)]
+}
+
+export function describeCatalog(
+  mcpTools: Record<string, MCP.McpTool>,
+  servers: readonly string[],
+  local: readonly Tool.Def[] = [],
+): string {
   return CodeMode.make({
-    tools: toolTree(
-      [...groupByServer(mcpTools, servers).values()].flat(),
-      () => () => Effect.fail(toolError("Tool preview is not executable.")),
+    tools: toolTree(catalogOf(mcpTools, servers, local), () => () =>
+      Effect.fail(toolError("Tool preview is not executable.")),
     ),
   }).instructions()
+}
+
+/**
+ * JSON text becomes data, so a script can use `result.items` without a JSON.parse step. Only a
+ * whole-text object or array counts: a truncated result (with its notice appended) or plain prose
+ * stays a string.
+ */
+function parseJsonText(text: string): unknown {
+  const trimmed = text.trim()
+  if (!(trimmed.startsWith("{") && trimmed.endsWith("}")) && !(trimmed.startsWith("[") && trimmed.endsWith("]")))
+    return text
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return text
+  }
 }
 
 const lastSegment = (uri: string) => {
@@ -107,7 +179,7 @@ function projectMcpResult(result: CallToolResult, collect: (attachment: Attachme
   }
 
   if (result.structuredContent !== undefined && result.structuredContent !== null) return result.structuredContent
-  if (text.length > 0) return text.join("\n")
+  if (text.length > 0) return parseJsonText(text.join("\n"))
   if (files > 0) {
     const noun = files === images ? "image" : "file"
     return `[${files} ${noun}${files === 1 ? "" : "s"} attached to the result]`
@@ -122,9 +194,9 @@ function toolTree(catalog: readonly CatalogEntry[], run: (entry: CatalogEntry) =
   for (const entry of catalog) {
     const namespace = (tree[entry.server] ??= {})
     namespace[entry.local] = SandboxTool.make({
-      description: entry.tool.def.description ?? "",
-      input: entry.tool.def.inputSchema as SandboxTool.JsonSchema,
-      output: entry.tool.def.outputSchema as SandboxTool.JsonSchema | undefined,
+      description: entry.description,
+      input: entry.input,
+      output: entry.output,
       run: run(entry),
     })
   }
@@ -133,7 +205,7 @@ function toolTree(catalog: readonly CatalogEntry[], run: (entry: CatalogEntry) =
 
 const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: {
   plugin: Plugin.Interface
-  entry: CatalogEntry
+  entry: CatalogEntry & { source: { type: "mcp"; tool: MCP.McpTool } }
   args: Record<string, unknown>
   callID: string
   ctx: Tool.Context
@@ -147,13 +219,14 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
     yield* input.ctx.ask({ permission: input.entry.key, metadata: {}, patterns: ["*"], always: ["*"] })
     // Deliberately mirrors McpCatalog.convertTool's transport call so the MCP service stays free of tool-loop concerns.
     return yield* Effect.promise(async () => {
-      const raw = await input.entry.tool.client.callTool(
-        { name: input.entry.tool.def.name, arguments: input.args },
+      const mcpTool = input.entry.source.tool
+      const raw = await mcpTool.client.callTool(
+        { name: mcpTool.def.name, arguments: input.args },
         CallToolResultSchema,
         {
           resetTimeoutOnProgress: true,
           signal: input.ctx.abort,
-          timeout: input.entry.tool.timeout,
+          timeout: mcpTool.timeout,
           // The MCP SDK only sends a progress token when this hook is present, enabling timeout resets.
           onprogress: () => {},
         },
@@ -185,7 +258,40 @@ const invokeChildTool = Effect.fn("CodeMode.invokeChildTool")(function* (input: 
   return result
 })
 
-export const CodeModeTool = Tool.define(
+/**
+ * One local tool call from a script, through the same steps session/tools.ts runs for a direct
+ * call: `tool.execute.before`, the tool's own `execute` (which asks permission itself where it
+ * needs to, and for a plugin tool truncates its output), `tool.execute.after`. The child context
+ * keeps the session, message, agent, abort signal and `ask` of the `execute` call; its `metadata`
+ * is a no-op, because the execute part's metadata is the running list of child calls and a child
+ * tool's title must not overwrite it.
+ */
+const invokeLocalTool = Effect.fn("CodeMode.invokeLocalTool")(function* (input: {
+  plugin: Plugin.Interface
+  tool: Tool.Def
+  args: Record<string, unknown>
+  callID: string
+  ctx: Tool.Context
+}) {
+  const child: Tool.Context = { ...input.ctx, callID: input.callID, metadata: () => Effect.void }
+  yield* input.plugin.trigger(
+    "tool.execute.before",
+    { tool: input.tool.id, sessionID: input.ctx.sessionID, callID: input.callID },
+    { args: input.args },
+  )
+  const result = yield* input.tool.execute(input.args, child)
+  yield* input.plugin.trigger(
+    "tool.execute.after",
+    { tool: input.tool.id, sessionID: input.ctx.sessionID, callID: input.callID, args: input.args },
+    result,
+  )
+  return result
+})
+
+/** Tools the registry exposes beside MCP: config-directory tool files and plugin tools, read per call. */
+export type LocalTools = () => Effect.Effect<readonly Tool.Def[]>
+
+export const make = (localTools: LocalTools) => Tool.define(
   CODE_MODE_TOOL,
   Effect.gen(function* () {
     const mcp = yield* MCP.Service
@@ -209,7 +315,10 @@ export const CodeModeTool = Tool.define(
         const ruleset = Permission.merge(agent.permission, session.permission ?? [])
         const mcpTools = Permission.visibleTools(yield* mcp.tools(), ruleset)
         const servers = Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize)
-        const catalog = [...groupByServer(mcpTools, servers).values()].flat()
+        const local = Object.values(
+          Permission.visibleTools(Object.fromEntries((yield* localTools()).map((tool) => [tool.id, tool])), ruleset),
+        )
+        const catalog = catalogOf(mcpTools, servers, local)
 
         const calls: CallEntry[] = []
         const attachments: Attachment[] = []
@@ -220,11 +329,18 @@ export const CodeModeTool = Tool.define(
         const callTool = (entry: CatalogEntry) => (input: unknown) =>
           Effect.gen(function* () {
             childCalls += 1
+            const args = (input ?? {}) as Record<string, unknown>
+            const callID = `${ctx.callID ?? entry.key}/${childCalls}`
+            if (entry.source.type === "local") {
+              const result = yield* invokeLocalTool({ plugin, tool: entry.source.tool, args, callID, ctx })
+              for (const attachment of result.attachments ?? []) attachments.push(attachment)
+              return parseJsonText(result.output)
+            }
             const result = yield* invokeChildTool({
               plugin,
-              entry,
-              args: (input ?? {}) as Record<string, unknown>,
-              callID: `${ctx.callID ?? entry.key}/${childCalls}`,
+              entry: entry as CatalogEntry & { source: { type: "mcp"; tool: MCP.McpTool } },
+              args,
+              callID,
               ctx,
             })
             return projectMcpResult(result, (attachment: Attachment) => void attachments.push(attachment))
@@ -308,3 +424,6 @@ export const CodeModeTool = Tool.define(
     return init
   }),
 )
+
+/** Code Mode over MCP tools only (no local tools); the registry uses `make` with its own tool list. */
+export const CodeModeTool = make(() => Effect.succeed([]))

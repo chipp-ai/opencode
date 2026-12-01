@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { CODE_MODE_TOOL, CodeModeTool, Parameters, describeCatalog } from "@/tool/code-mode"
+import { CODE_MODE_TOOL, CodeModeTool, Parameters, describeCatalog, make as makeCodeMode } from "@/tool/code-mode"
 import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
@@ -139,7 +139,9 @@ describe("code mode execute", () => {
   test("the static base description carries no catalog; the registry appends it", async () => {
     const tool = await build({ github_list_issues: mcpTool("list_issues", () => "") })
     expect(tool.id).toBe(CODE_MODE_TOOL)
-    expect(tool.description).toBe("Run a confined orchestration script with access to connected MCP tools.")
+    expect(tool.description).toStartWith(
+      "Run a confined orchestration script with access to connected MCP tools and local (custom and plugin) tools.",
+    )
     expect(tool.description).not.toContain("Available tools")
     expect(tool.description).not.toContain("list_issues")
   })
@@ -726,5 +728,106 @@ describe("code mode permission visibility", () => {
       { permission: "c_tool", pattern: "something", action: "deny" },
     ])
     expect(Object.keys(visible)).toEqual(["b_tool", "c_tool"])
+  })
+})
+
+describe("code mode local tools", () => {
+  // A local tool (config-directory file or plugin tool) as the registry hands it over.
+  function localTool(id: string, run: (args: Record<string, unknown>, ctx: Tool.Context) => string): Tool.Def {
+    return {
+      id,
+      description: `local ${id}`,
+      parameters: Schema.Unknown,
+      jsonSchema: { type: "object", properties: { id: { type: "string" } } },
+      execute: (args, toolCtx) =>
+        Effect.sync(() => ({ title: id, metadata: {}, output: run(args as Record<string, unknown>, toolCtx) })),
+    }
+  }
+
+  function buildLocal(local: Tool.Def[], trigger?: Plugin.Interface["trigger"], permission?: PermissionV1.Rule[]) {
+    return Effect.runPromise(
+      makeCodeMode(() => Effect.succeed(local)).pipe(
+        Effect.flatMap(Tool.init),
+        Effect.provide(harness({ mcpTools: {}, servers: [], trigger, permission })),
+      ),
+    )
+  }
+
+  test("catalog lists local tools under tools.local", () => {
+    const description = describeCatalog({}, [], [localTool("board_lookup", () => "")])
+    expect(description).toContain("tools.local.board_lookup(")
+    expect(description).toContain("local board_lookup")
+  })
+
+  test("a script calls a local tool through the plugin hooks, with the execute call's context", async () => {
+    const hooks: string[] = []
+    const seen: Array<{ sessionID: string; callID?: string }> = []
+    const trigger = ((name: string, input: { tool: string; callID: string }, output: unknown) =>
+      Effect.sync(() => {
+        hooks.push(`${name}:${input.tool}:${input.callID}`)
+        return output
+      })) as unknown as Plugin.Interface["trigger"]
+    const tool = await buildLocal(
+      [
+        localTool("board_lookup", (args, toolCtx) => {
+          seen.push({ sessionID: toolCtx.sessionID, callID: toolCtx.callID })
+          return JSON.stringify({ id: args.id, status: "open" })
+        }),
+      ],
+      trigger,
+    )
+    const out = await Effect.runPromise(
+      tool.execute(
+        {
+          code: `
+            const a = await tools.local.board_lookup({ id: "c1" })
+            const b = await tools.local.board_lookup({ id: "c2" })
+            return [a.status, b.id]
+          `,
+        },
+        ctx,
+      ),
+    )
+    // JSON text arrives parsed, so the script reads fields directly.
+    expect(JSON.parse(out.output)).toEqual(["open", "c2"])
+    expect(hooks).toEqual([
+      "tool.execute.before:board_lookup:call_code_mode/1",
+      "tool.execute.after:board_lookup:call_code_mode/1",
+      "tool.execute.before:board_lookup:call_code_mode/2",
+      "tool.execute.after:board_lookup:call_code_mode/2",
+    ])
+    expect(seen).toEqual([
+      { sessionID: ctx.sessionID, callID: "call_code_mode/1" },
+      { sessionID: ctx.sessionID, callID: "call_code_mode/2" },
+    ])
+    expect(out.metadata.toolCalls.map((call) => call.tool)).toEqual(["local.board_lookup", "local.board_lookup"])
+  })
+
+  test("a local tool's own permission ask still runs, and a denial is catchable in the script", async () => {
+    const tool = await buildLocal([
+      {
+        ...localTool("dispatch", () => "sent"),
+        execute: (_args, toolCtx) =>
+          toolCtx.ask({ permission: "dispatch", patterns: ["*"], always: [], metadata: {} }).pipe(
+            Effect.as({ title: "dispatch", metadata: {}, output: "sent" }),
+          ),
+      },
+    ])
+    const denying: Tool.Context = { ...ctx, ask: () => Effect.die(new Error("rejected by the user")) }
+    const out = await Effect.runPromise(
+      tool.execute(
+        { code: "try { return await tools.local.dispatch({}) } catch (e) { return 'denied: ' + e.message }" },
+        denying,
+      ),
+    )
+    expect(out.output).toBe("denied: rejected by the user")
+  })
+
+  test("a local tool the agent denies is not in the catalog", async () => {
+    const tool = await buildLocal([localTool("board_lookup", () => "x")], undefined, [
+      { permission: "board_lookup", pattern: "*", action: "deny" },
+    ])
+    const error = await failure(tool.execute({ code: "return await tools.local.board_lookup({})" }, ctx))
+    expect(error.message).toContain("board_lookup")
   })
 })

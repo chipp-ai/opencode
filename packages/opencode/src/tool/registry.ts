@@ -123,7 +123,11 @@ const layer = Layer.effect(
     const monitorstop = yield* MonitorStopTool
     const agent = yield* Agent.Service
     const codeMode = flags.experimentalCodeMode ? yield* Effect.promise(() => import("./code-mode")) : undefined
-    const codeModeTool = codeMode ? yield* codeMode.CodeModeTool : undefined
+    // Code Mode reads the local tools (config-directory tool files and live plugin tools) when a
+    // script runs, through `local()` below, so a tool a plugin adds mid-session is callable at once.
+    // `local` is assigned once `state` exists; the tool only calls it during execution.
+    let local: () => Effect.Effect<Tool.Def[]> = () => Effect.succeed([])
+    const codeModeTool = codeMode ? yield* codeMode.make(() => local()) : undefined
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("ToolRegistry.state")(function* (ctx) {
@@ -271,12 +275,18 @@ const layer = Layer.effect(
       }),
     )
 
-    const all: Interface["all"] = Effect.fn("ToolRegistry.all")(function* () {
+    /** Tool files from the config directories plus every plugin's live `tool` entries. */
+    local = Effect.fn("ToolRegistry.local")(function* () {
       const s = yield* InstanceState.get(state)
       const live = (yield* plugin.list()).flatMap((p) =>
         Object.entries(p.tool ?? {}).map(([id, def]) => s.pluginTool(id, def)),
       )
-      return [...s.builtin, ...s.custom, ...live] as Tool.Def[]
+      return [...s.custom, ...live] as Tool.Def[]
+    })
+
+    const all: Interface["all"] = Effect.fn("ToolRegistry.all")(function* () {
+      const s = yield* InstanceState.get(state)
+      return [...s.builtin, ...(yield* local())] as Tool.Def[]
     })
 
     const ids: Interface["ids"] = Effect.fn("ToolRegistry.ids")(function* () {
@@ -301,12 +311,16 @@ const layer = Layer.effect(
     const describeCodeMode = Effect.fn("ToolRegistry.describeCodeMode")(function* (input: {
       agent: Agent.Info
       permission?: PermissionV1.Ruleset
+      local: readonly Tool.Def[]
     }) {
       if (!codeMode) return
       const ruleset = Permission.merge(input.agent.permission, input.permission ?? [])
       const tools = Permission.visibleTools(yield* mcp.tools(), ruleset)
-      if (Object.keys(tools).length === 0) return
-      return codeMode.describeCatalog(tools, Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize))
+      const localTools = Object.values(
+        Permission.visibleTools(Object.fromEntries(input.local.map((tool) => [tool.id, tool])), ruleset),
+      )
+      if (Object.keys(tools).length === 0 && localTools.length === 0) return
+      return codeMode.describeCatalog(tools, Object.keys(yield* mcp.clients()).map(McpCatalog.sanitize), localTools)
     })
 
     const tools: Interface["tools"] = Effect.fn("ToolRegistry.tools")(function* (input) {
@@ -323,10 +337,16 @@ const layer = Layer.effect(
         return true
       })
 
+      // With Code Mode offered, local tools are reached through `execute` (tools.local.<id>) and
+      // left out of the direct list: their schemas then cost context only through the catalog's
+      // budgeted signatures and search. Built-in tools stay direct.
+      const localIds = new Set((yield* local()).map((tool) => tool.id))
       const codeModeDescription = filtered.some((tool) => tool.id === "execute")
-        ? yield* describeCodeMode(input)
+        ? yield* describeCodeMode({ ...input, local: filtered.filter((tool) => localIds.has(tool.id)) })
         : undefined
-      const visible = filtered.filter((tool) => tool.id !== "execute" || codeModeDescription)
+      const visible = filtered.filter((tool) =>
+        tool.id === "execute" ? !!codeModeDescription : !(codeModeDescription && localIds.has(tool.id)),
+      )
 
       return yield* Effect.forEach(
         visible,

@@ -51,9 +51,10 @@ const brokenPluginLayer = Layer.succeed(
 )
 
 const root = LayerNode.group([ToolRegistry.node, Agent.node])
+// Code Mode is on by default; these tests cover the direct tool list, so they turn it off.
 const replacements = [
   [Config.node, configLayer],
-  [RuntimeFlags.node, RuntimeFlags.layer()],
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalCodeMode: false })],
 ] as const
 
 const it = testEffect(LayerNode.compile(root, replacements))
@@ -84,6 +85,20 @@ const withEmptyCodeMode = testEffect(
   LayerNode.compile(root, [
     [Config.node, configLayer],
     [RuntimeFlags.node, RuntimeFlags.layer({ experimentalCodeMode: true })],
+    [
+      MCP.node,
+      Layer.mock(MCP.Service, {
+        tools: () => Effect.succeed({}),
+        clients: () => Effect.succeed({}),
+      }),
+    ],
+  ]),
+)
+// Code Mode on (the default) with no MCP server: local tools alone must still offer `execute`.
+const withLocalCodeMode = testEffect(
+  LayerNode.compile(root, [
+    [Config.node, configLayer],
+    [RuntimeFlags.node, RuntimeFlags.layer()],
     [
       MCP.node,
       Layer.mock(MCP.Service, {
@@ -147,6 +162,49 @@ describe("tool.registry", () => {
       expect(ids).toContain("execute")
       expect(tools.map((tool) => tool.id)).toContain("execute")
       expect(execute?.description).toContain("tools.weather.current(input: {\n  city: string,\n})")
+    }),
+  )
+
+  withLocalCodeMode.instance("code mode is on by default and moves local tools behind execute", () =>
+    Effect.gen(function* () {
+      // With no environment set, the flag defaults to on.
+      const defaults = yield* Effect.promise(() =>
+        Effect.runPromise(Effect.service(RuntimeFlags.Service).pipe(Effect.provide(RuntimeFlags.layer()))),
+      )
+      expect(defaults.experimentalCodeMode).toBe(true)
+      const test = yield* TestInstance
+      const dir = path.join(test.directory, ".opencode", "tool")
+      yield* Effect.promise(() => fs.mkdir(dir, { recursive: true }))
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(dir, "board.ts"),
+          [
+            "export const lookup = {",
+            "  description: 'Look up a container on the board',",
+            "  args: {},",
+            "  execute: async () => JSON.stringify({ status: 'open' }),",
+            "}",
+            "",
+          ].join("\n"),
+        ),
+      )
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      // Still registered (ids and all list every tool) ...
+      expect(yield* registry.ids()).toContain("board_lookup")
+      const tools = yield* registry.tools({
+        providerID: ProviderV2.ID.opencode,
+        modelID: ModelV2.ID.make("test"),
+        agent: yield* agents.defaultInfo(),
+      })
+      const ids = tools.map((tool) => tool.id)
+      // ... but offered to the model only through execute.
+      expect(ids).not.toContain("board_lookup")
+      expect(ids).toContain("execute")
+      expect(ids).toContain("read")
+      const execute = tools.find((tool) => tool.id === "execute")
+      expect(execute?.description).toContain("tools.local.board_lookup(")
+      expect(execute?.description).toContain("Look up a container on the board")
     }),
   )
 
