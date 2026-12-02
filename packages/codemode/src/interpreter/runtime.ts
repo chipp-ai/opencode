@@ -2913,7 +2913,8 @@ class Interpreter<R> {
           const raw = yield* self.evaluateExpression(asNode(expressions[index], "expressions"))
           // The preserving checkpoint keeps sandbox values intact, so coerceToString renders
           // them directly (ISO date, /regex/ literal form) instead of a JSON-serialized husk.
-          output += coerceToString(boundedData(raw, "Template interpolation"))
+          // An Error value loses its brand in the copy, so it is rendered first ("Name: message").
+          output += coerceToString(errorBrandName(raw) !== undefined ? raw : boundedData(raw, "Template interpolation"))
         }
       }
 

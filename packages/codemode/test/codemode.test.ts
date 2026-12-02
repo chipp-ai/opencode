@@ -120,6 +120,34 @@ describe("CodeMode host failure boundary", () => {
     if (result.ok) expect(result.value).toStrictEqual({ isError: true, message: "Refused" })
   })
 
+  test("a caught tool failure coerces to 'Error: message' like JS", async () => {
+    const result = await Effect.runPromise(
+      CodeMode.make({
+        tools: {
+          host: {
+            call: Tool.make({
+              description: "Refuse",
+              input: Schema.Struct({}),
+              output: Schema.String,
+              run: () => Effect.fail(toolError("Refused")),
+            }),
+          },
+        },
+      }).execute(`
+        try {
+          await tools.host.call({})
+          return "no"
+        } catch (e) {
+          return [String(e), \`\${e}\`, "x: " + e, String(new TypeError("")), String(new RangeError("bad"))]
+        }
+      `),
+    )
+
+    expect(result.ok).toBe(true)
+    if (result.ok)
+      expect(result.value).toStrictEqual(["Error: Refused", "Error: Refused", "x: Error: Refused", "TypeError", "RangeError: bad"])
+  })
+
   test("propagates host interruption instead of returning a diagnostic", async () => {
     const exit = await Effect.runPromiseExit(
       CodeMode.make({
