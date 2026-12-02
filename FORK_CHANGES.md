@@ -18,6 +18,15 @@ A full re-base onto upstream is its own project: diff behavior and stored data f
 
 ## Implemented
 
+### Unanswered permission prompts and shell exit no longer hang a tool call (2026-12-02)
+
+A customer workspace server (headless, prompts answered from a web client) had bash parts "running" for hours. The command had not run: the shell tool's `external_directory` scan asked about the parent of the session directory, nobody answered, and aborting the session did not end the wait.
+
+- **Abort ends a permission wait:** tool bodies run through `run.promise`, detached from the turn's fiber, so an abort marked the part aborted but left the tool blocked in `ctx.ask` and the request pending in `GET /permission`. `ctx.ask` in `session/tools.ts` now races the AI SDK abort signal; an interrupted ask removes the request and publishes a reject reply.
+- **`cd` is followed by the path scan:** relative arguments after a top-level POSIX `cd` (not in a subshell, pipeline or loop body, not beside `||`) resolve from its target, so `cd repo && git worktree add ../wt && cd ../wt` stays inside the project. `/dev/null` never counts as outside.
+- **Exit is reported when a descendant holds the pipes:** `CrossSpawnSpawner` reported exit on `close`, so a command whose background child or daemon inherited stdout ran until that child died or the tool timed out. After `exit` it waits one second for output, then destroys its pipe ends. The abort and timeout kills are bounded so the tool always returns.
+- **Verified:** Bun 1.3.14. New tests fail on the old code: `test/session/tools.test.ts` (abort during an ask), `test/tool/shell.test.ts` (cd tracking, subshell and `||` cases, a background child holding stdout). `test/tool/shell.test.ts` 27 pass, `test/permission/next.test.ts` 79 pass, core `test/effect/cross-spawn-spawner.test.ts` + `test/shell.test.ts` 30 pass; `bun typecheck` clean in `packages/core`.
+
 ### Code Mode on by default, over MCP and local tools; MCP sessions terminated on close (2026-12-01)
 
 Upstream 2.0 ships Code Mode (`@opencode/codemode`, on by default for MCP servers): the model writes one script that calls tools and returns only what it needs, instead of one model step per tool call with every tool schema and intermediate result in context. Upstream's version lives in the 2.x `packages/core` and depends on Effect 4.1 and the `psychoscript` package, so it does not port to this tree. This fork already carried the earlier upstream interpreter (`packages/codemode`, progressive catalog with a 2,000-token signature budget plus `tools.$codemode.search`) and an `execute` tool for the legacy (V1) prompt loop, behind `OPENCODE_EXPERIMENTAL_CODE_MODE` and for MCP tools only. This change finishes that path instead of rebasing onto 2.x (see the decision below).
