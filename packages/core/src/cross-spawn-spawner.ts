@@ -275,6 +275,19 @@ export const make = Effect.gen(function* () {
       })
       proc.on("exit", (...args) => {
         exit = args
+        // "close" waits for every stdio pipe to close, and a descendant that
+        // inherited them (`server &`, a daemon) keeps them open after the
+        // process itself exits, so a shell command whose child outlives it
+        // never reported its exit and the caller waited until that child died
+        // (bash tool parts stuck "running"). Give buffered output a moment to
+        // drain, then stop reading: destroying our ends of the pipes emits
+        // "close", which reports the exit code captured above. The descendant
+        // keeps running; only this process's pipes are released.
+        if (!proc.stdio.some((item) => item && !item.destroyed)) return
+        setTimeout(() => {
+          if (end) return
+          for (const item of proc.stdio) item?.destroy()
+        }, 1_000).unref()
       })
       proc.on("close", (...args) => {
         if (end) return

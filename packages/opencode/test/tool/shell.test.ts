@@ -908,6 +908,73 @@ describe("tool.shell permissions", () => {
     }),
   )
 
+  each("resolves relative paths after cd from the cd target", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      yield* Effect.promise(() => Bun.write(path.join(tmp, "repo", "file.txt"), "x"))
+      yield* Effect.promise(() => Bun.write(path.join(tmp, "notes", "a.md"), "x"))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          // ws-valor 2026-12-02: `../wt` and `..` were resolved from the session
+          // directory, so these asked external_directory for its parent and the
+          // unanswered prompt left the bash part running for hours.
+          yield* run(
+            {
+              command: `cd ${path.join(tmp, "repo")} && git status 2>&1 | tail -1; cd ../notes && cat ../repo/file.txt | head -1; cp ../notes/a.md /dev/null`,
+            },
+            capture(requests),
+          )
+          expect(requests.find((r) => r.permission === "external_directory")).toBeUndefined()
+        }),
+      )
+    }),
+  )
+
+  each("still asks for paths outside the project after cd", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      yield* Effect.promise(() => Bun.write(path.join(tmp, "repo", "file.txt"), "x"))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const err = new Error("stop after permission")
+          const requests: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          expect(
+            yield* fail({ command: `cd ${path.join(tmp, "repo")} && cat ../../outside.txt` }, capture(requests, err)),
+          ).toMatchObject({ message: err.message })
+          expect(requests.find((r) => r.permission === "external_directory")?.patterns).toContain(
+            glob(path.join(path.dirname(tmp), "*")),
+          )
+        }),
+      )
+    }),
+  )
+
+  each("does not follow cd inside a subshell or after ||", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      yield* Effect.promise(() => Bun.write(path.join(tmp, "a", "b", "file.txt"), "x"))
+      yield* runIn(
+        tmp,
+        Effect.gen(function* () {
+          const err = new Error("stop after permission")
+          const sub: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          expect(
+            yield* fail({ command: `(cd ${path.join(tmp, "a", "b")}); cat ../outside.txt` }, capture(sub, err)),
+          ).toMatchObject({ message: err.message })
+          expect(sub.find((r) => r.permission === "external_directory")).toBeDefined()
+          const or: Array<Omit<PermissionV1.Request, "id" | "sessionID" | "tool">> = []
+          expect(
+            yield* fail({ command: `true || cd ${path.join(tmp, "a", "b")}; cat ../outside.txt` }, capture(or, err)),
+          ).toMatchObject({ message: err.message })
+          expect(or.find((r) => r.permission === "external_directory")).toBeDefined()
+        }),
+      )
+    }),
+  )
+
   each("does not ask for external_directory permission when rm inside project", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped()
@@ -1038,6 +1105,28 @@ describe("tool.shell abort", () => {
         }),
       ),
     15_000,
+  )
+
+  it.live(
+    "returns when the shell exits while a background child holds stdout",
+    () =>
+      runIn(
+        projectRoot,
+        Effect.gen(function* () {
+          // A daemon (git credential-cache--daemon, a dev server) started by the
+          // command can inherit the output pipe. The tool must finish on the
+          // shell's exit, not wait for the pipe to close.
+          const started = Date.now()
+          const result = yield* run({
+            command: `(sleep 30 &) ; seq 1 1000 | head -2`,
+            timeout: 20_000,
+          })
+          expect(result.metadata.exit).toBe(0)
+          expect(result.output).toContain("2")
+          expect(Date.now() - started).toBeLessThan(10_000)
+        }),
+      ),
+    30_000,
   )
 
   it.live(

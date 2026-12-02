@@ -124,6 +124,29 @@ function commands(node: Node) {
   return node.descendantsOfType("command").filter((child): child is Node => Boolean(child))
 }
 
+// A POSIX `cd` moves the directory that later commands in the same string run
+// in only when it runs in the top-level shell: not inside a subshell, pipeline,
+// command substitution, function or loop body, and not on either side of `||`
+// (where it may be skipped). Path arguments after such a `cd` resolve from its
+// target, so `cd repo && git worktree add ../wt && cd ../wt` is not read as
+// touching the parent of the session directory.
+function sequential(node: Node) {
+  const self = node.parent?.type === "redirected_statement" ? node.parent : node
+  if (self.previousSibling?.type === "||" || self.nextSibling?.type === "||") return false
+  for (let item = self.parent; item; item = item.parent) {
+    if (item.type === "program" || item.type === "list") continue
+    if (item.type !== "pipeline" && item.type !== "redirected_statement") return false
+    // tree-sitter-bash parses `cd x && git log 2>&1 | tail -1` as
+    // pipeline(redirected_statement(list(cd x && git log)), tail). Bash binds
+    // `|` and the redirect to `git log` alone, so a `cd` before the last
+    // element of that leading list still runs in the top-level shell.
+    let head = item.firstNamedChild
+    while (head?.type === "redirected_statement") head = head.firstNamedChild
+    if (head?.type !== "list" || !head.lastNamedChild || self.endIndex > head.lastNamedChild.startIndex) return false
+  }
+  return true
+}
+
 function unquote(text: string) {
   if (text.length < 2) return text
   const first = text[0]
@@ -388,6 +411,11 @@ export const ShellTool = Tool.define(
         always: new Set<string>(),
       }
       const shellKind = ShellID.toKind(Shell.name(shell))
+      const posix = !ps && shellKind !== "cmd"
+      // Directory the next command runs in, as far as a static read can tell.
+      // Only POSIX `cd` is followed; an unresolvable target (`cd "$X"`, `cd -`)
+      // falls back to the session directory, as before.
+      let current = cwd
 
       for (const node of commands(root)) {
         const command = parts(node)
@@ -396,12 +424,23 @@ export const ShellTool = Tool.define(
 
         if (cmd && (FILES.has(cmd) || (shellKind === "cmd" && CMD_FILES.has(cmd)))) {
           for (const arg of pathArgs(command, ps, shellKind === "cmd")) {
-            const resolved = yield* argPath(arg, cwd, ps, shell)
+            const resolved = yield* argPath(arg, current, ps, shell)
             yield* Effect.logInfo("resolved path", { arg, resolved })
-            if (!resolved || containsPath(resolved, instance)) continue
+            // `cp x /dev/null` discards output; it never reaches outside the project.
+            if (!resolved || resolved === "/dev/null" || containsPath(resolved, instance)) continue
             const dir = (yield* fs.isDir(resolved)) ? resolved : path.dirname(resolved)
             scan.dirs.add(dir)
           }
+        }
+
+        if (posix && cmd === "cd" && sequential(node)) {
+          const target = tokens.slice(1).find((item) => item === "-" || !item.startsWith("-"))
+          current =
+            target === undefined
+              ? os.homedir()
+              : target === "-"
+                ? cwd
+                : ((yield* argPath(target, current, false, shell)) ?? cwd)
         }
 
         if (tokens.length && (!cmd || !CWD.has(cmd))) {
@@ -545,13 +584,16 @@ export const ShellTool = Tool.define(
             timeout.pipe(Effect.map(() => ({ kind: "timeout" as const, code: null }))),
           ])
 
+          // The kill waits for the process to report its exit. Bound that wait
+          // and ignore a failed kill (the shell already gone), so an abort or a
+          // timeout always returns its result instead of hanging or dying.
           if (exit.kind === "abort") {
             aborted = true
-            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
+            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.timeout("10 seconds"), Effect.ignore)
           }
           if (exit.kind === "timeout") {
             expired = true
-            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
+            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.timeout("10 seconds"), Effect.ignore)
           }
 
           return exit.kind === "exit" ? exit.code : null
