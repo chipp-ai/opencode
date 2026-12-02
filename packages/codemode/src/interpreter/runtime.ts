@@ -547,6 +547,9 @@ const invokeArrayStatic = (name: string, args: Array<unknown>, node: AstNode): u
   }
 }
 
+// Math methods that read every argument (see applyCollectionCallback's arity trim).
+const variadicMathMethods = new Set(["max", "min", "hypot"])
+
 const invokeGlobalMethod = (ref: GlobalMethodReference, args: Array<unknown>, node: AstNode): unknown => {
   if (ref.namespace === "console")
     throw new InterpreterRuntimeError(`console.${ref.name} is not available in CodeMode.`, node)
@@ -2355,26 +2358,48 @@ class Interpreter<R> {
     })
   }
 
-  // Runs a collection callback accepting a user function or supported builtin callable,
-  // mirroring the array-method callback contract.
+  // Turns a callback argument into something the interpreter can call, for every builtin that
+  // takes one (Array.map/filter/..., Map/Set/URLSearchParams.forEach, String.replace).
+  // Accepts a user function or a supported builtin callable, so JS idioms work as in JS:
+  // `filter(Boolean)`, `map(String)`, `map(encodeURIComponent)`, and global statics passed by
+  // reference such as `filter(Array.isArray)`, `map(Math.floor)`, `map(JSON.parse)`,
+  // `map(Object.keys)`, `forEach(console.log)`. A static gets the same (item, index, collection)
+  // arguments JS passes and runs exactly as a direct call would (same per-method checks, same
+  // bounded result), so `map(Number.parseInt)` gives NaN for index 1 just like JS.
+  // Builtins are synchronous; only CodeModeFunctions can await tool calls.
   private applyCollectionCallback(
     callback: unknown,
     name: string,
     node: AstNode,
   ): (args: Array<unknown>) => Effect.Effect<unknown, unknown, R> {
-    if (
-      !(callback instanceof CodeModeFunction) &&
-      !(callback instanceof CoercionFunction) &&
-      !(callback instanceof UriFunction)
-    ) {
-      throw new InterpreterRuntimeError(`${name} expects a function callback.`, node)
+    if (callback instanceof CoercionFunction)
+      return (callbackArgs) => Effect.succeed(invokeCoercion(callback, callbackArgs, node))
+    if (callback instanceof UriFunction)
+      return (callbackArgs) => Effect.succeed(invokeUriFunction(callback, callbackArgs, node))
+    if (callback instanceof GlobalMethodReference) {
+      // The Math helpers check that EVERY argument is a number, while JS just ignores the
+      // index and collection a callback also receives. Trim to the method's JS arity so
+      // `map(Math.floor)` works; the variadic ones keep every argument and fail loudly
+      // (JS returns NaN there, which is never what the script meant).
+      const arity =
+        callback.namespace === "Math" && !variadicMathMethods.has(callback.name)
+          ? (Math as unknown as Record<string, unknown>)[callback.name]
+          : undefined
+      const trim = typeof arity === "function" ? arity.length : undefined
+      return (callbackArgs) => {
+        const callArgs = trim === undefined ? callbackArgs : callbackArgs.slice(0, trim)
+        return Effect.succeed(
+          callback.namespace === "console"
+            ? this.invokeConsole(callback.name, callArgs, node)
+            : boundedData(
+                invokeGlobalMethod(callback, callArgs, node),
+                `${callback.namespace}.${callback.name} result`,
+              ),
+        )
+      }
     }
-    return (callbackArgs) =>
-      callback instanceof CoercionFunction
-        ? Effect.succeed(invokeCoercion(callback, callbackArgs, node))
-        : callback instanceof UriFunction
-          ? Effect.succeed(invokeUriFunction(callback, callbackArgs, node))
-          : this.invokeFunction(callback, callbackArgs)
+    if (callback instanceof CodeModeFunction) return (callbackArgs) => this.invokeFunction(callback, callbackArgs)
+    throw new InterpreterRuntimeError(`${name} expects a function callback.`, node)
   }
 
   private invokeMapMethod(
@@ -2640,24 +2665,9 @@ class Interpreter<R> {
         return Effect.succeed(Array.from(target.entries(), ([index, item]): Array<unknown> => [index, item]))
     }
 
-    const callback = args[0]
-    if (
-      !(callback instanceof CodeModeFunction) &&
-      !(callback instanceof CoercionFunction) &&
-      !(callback instanceof UriFunction)
-    ) {
-      throw new InterpreterRuntimeError(`Array.${name} expects a function callback.`, node)
-    }
-    const self = this
-    // Accept a user function or supported builtin callable, so idioms such as
-    // `filter(Boolean)`, `map(String)`, and `map(encodeURIComponent)` work as in JS. Builtins
-    // are synchronous; only CodeModeFunctions can await tool calls.
-    const apply = (callbackArgs: Array<unknown>): Effect.Effect<unknown, unknown, R> =>
-      callback instanceof CoercionFunction
-        ? Effect.succeed(invokeCoercion(callback, callbackArgs, node))
-        : callback instanceof UriFunction
-          ? Effect.succeed(invokeUriFunction(callback, callbackArgs, node))
-          : self.invokeFunction(callback, callbackArgs)
+    // Same callback contract as Map/Set forEach: a user function or a supported builtin
+    // callable (see applyCollectionCallback).
+    const apply = this.applyCollectionCallback(args[0], `Array.${name}`, node)
     return Effect.gen(function* () {
       // Iterate a snapshot taken at call time so a callback that mutates the array can't
       // self-extend the loop - matching JS, where elements appended during iteration are not visited.

@@ -422,4 +422,25 @@ describe("H5: builtin coercion functions work as array callbacks", () => {
     const err = await error(`return [1,2,3].map(42)`)
     expect(err.message).toContain("callback")
   })
+
+  // A global static passed by reference was rejected as "expects a function callback"
+  // until chipp.14, so `filter(Array.isArray)` failed in real sessions.
+  test("global statics work as callbacks", async () => {
+    expect(await value(`return [[1], 2, [3]].filter(Array.isArray)`)).toEqual([[1], [3]])
+    expect(await value(`return [1.5, 2.7].map(Math.floor)`)).toEqual([1, 2])
+    expect(await value(`return ['{"a":1}'].map(JSON.parse)`)).toEqual([{ a: 1 }])
+    expect(await value(`return [{ a: 1, b: 2 }].map(Object.keys)`)).toEqual([["a", "b"]])
+    expect(await value(`return [1, 2.5].every(Number.isInteger)`)).toBe(false)
+    expect(await value(`const out = []; new Set([[1], 2]).forEach(v => out.push(Array.isArray(v))); return out`)).toEqual([
+      true,
+      false,
+    ])
+  })
+
+  test("a static that rejects its input still fails as a direct call would", async () => {
+    const err = await error(`return ["{bad"].map(JSON.parse)`)
+    expect(err.message).toContain("JSON.parse")
+    // Variadic Math methods keep the index and array arguments, so they fail loudly.
+    expect((await error(`return [1, 2].map(Math.max)`)).message).toContain("Math.max")
+  })
 })
