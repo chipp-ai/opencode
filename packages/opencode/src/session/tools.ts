@@ -5,6 +5,7 @@ import { ProviderTransform } from "@/provider/transform"
 import { MCP } from "@/mcp"
 import { McpCatalog } from "@/mcp/catalog"
 import { Permission } from "@/permission"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Tool } from "@/tool/tool"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
@@ -78,6 +79,13 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           },
         }
       }),
+    // The tool body runs through `run.promise`, detached from the turn's fiber,
+    // so aborting the session does not interrupt it. Without this race a tool
+    // waiting on a permission reply kept waiting after the abort: the processor
+    // marked the part "Tool execution aborted", but the request stayed pending
+    // in Permission (listed by GET /permission) and the tool fiber never ended
+    // (ws-valor, 2026-12-02). Interrupting the ask removes the pending request
+    // and publishes a reject reply so clients drop the prompt.
     ask: (req) =>
       permission
         .ask({
@@ -86,7 +94,19 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           tool: { messageID: input.processor.message.id, callID: options.toolCallId },
           ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
         })
-        .pipe(Effect.orDie),
+        .pipe(
+          Effect.raceFirst(
+            Effect.callback<never, PermissionV1.RejectedError>((resume) => {
+              const signal = options.abortSignal
+              if (!signal) return
+              const reject = () => resume(Effect.fail(new PermissionV1.RejectedError()))
+              if (signal.aborted) return reject()
+              signal.addEventListener("abort", reject, { once: true })
+              return Effect.sync(() => signal.removeEventListener("abort", reject))
+            }),
+          ),
+          Effect.orDie,
+        ),
   })
 
   for (const item of yield* registry.tools({

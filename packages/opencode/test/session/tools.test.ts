@@ -48,8 +48,15 @@ const fakePlugin = Plugin.Service.of({
   trigger: (_name, _input, output) => Effect.succeed(output),
 } satisfies Plugin.Interface)
 
+// The "asker" tool's permission request is never answered, like a prompt no
+// client is showing; `pendingAsks` counts requests that are still waiting.
+let pendingAsks = 0
 const fakePermission = Permission.Service.of({
-  ask: () => Effect.void,
+  ask: () =>
+    Effect.suspend(() => {
+      pendingAsks++
+      return Effect.never
+    }).pipe(Effect.ensuring(Effect.sync(() => pendingAsks--))),
   reply: () => Effect.void,
   list: () => Effect.succeed([]),
 } satisfies Permission.Interface)
@@ -70,7 +77,7 @@ const layer = Layer.mergeAll(
   Layer.succeed(
     ToolRegistry.Service,
     ToolRegistry.Service.of({
-      ids: () => Effect.succeed(["timing"]),
+      ids: () => Effect.succeed(["timing", "asker"]),
       all: () => Effect.succeed([]),
       named: () => Effect.die("unused"),
       tools: () =>
@@ -85,6 +92,17 @@ const layer = Layer.mergeAll(
                 yield* ctx.metadata({ metadata: { output: "first" } })
                 yield* ctx.metadata({ metadata: { output: "second" } })
                 return { title: "timing", metadata: {}, output: "done" }
+              }),
+          } satisfies Tool.Def,
+          {
+            id: "asker",
+            description: "waits on a permission request",
+            parameters: Schema.Struct({}),
+            jsonSchema: { type: "object", properties: {} },
+            execute: (_args, ctx) =>
+              Effect.gen(function* () {
+                yield* ctx.ask({ permission: "external_directory", patterns: ["/x/*"], always: [], metadata: {} })
+                return { title: "asker", metadata: {}, output: "ran" }
               }),
           } satisfies Tool.Def,
         ]),
@@ -163,5 +181,42 @@ it.effect("preserves running tool start time across metadata updates", () =>
     if (state.state.status === "running") {
       expect(state.state.time.start).toBe(100)
     }
+  }),
+)
+
+it.effect("aborting the turn ends a tool waiting on a permission reply", () =>
+  Effect.gen(function* () {
+    const processor = {
+      message: { id: messageID, sessionID } as SessionV1.Assistant,
+      updateToolCall: () => Effect.die("unused"),
+      completeToolCall: () => Effect.void,
+    } satisfies Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall">
+    const tools = yield* SessionTools.resolve({
+      agent,
+      model,
+      session: { id: sessionID, permission: [] } as unknown as Session.Info,
+      processor,
+      bypassAgentCheck: false,
+      messages: [],
+      promptOps: {} as never,
+    })
+    const execute = tools.asker.execute
+    if (!execute) throw new Error("asker tool is missing execute")
+
+    // ws-valor 2026-12-02: the abort marked the part aborted but the tool kept
+    // waiting on the prompt, so the request stayed pending for hours.
+    const controller = new AbortController()
+    const result = Promise.resolve(execute({}, { toolCallId: callID, abortSignal: controller.signal, messages: [] }))
+    yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    expect(pendingAsks).toBe(1)
+    controller.abort()
+    const settled = yield* Effect.promise(() =>
+      result.then(
+        () => "resolved",
+        () => "rejected",
+      ),
+    )
+    expect(settled).toBe("rejected")
+    expect(pendingAsks).toBe(0)
   }),
 )

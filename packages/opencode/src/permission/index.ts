@@ -98,11 +98,19 @@ const layer = Layer.effect(
       const deferred = yield* Deferred.make<void, PermissionV1.RejectedError | PermissionV1.CorrectedError>()
       pending.set(id, { info, deferred })
       yield* events.publish(Event.Asked, info)
-      return yield* Effect.ensuring(
-        Deferred.await(deferred),
-        Effect.sync(() => {
-          pending.delete(id)
-        }),
+      return yield* Deferred.await(deferred).pipe(
+        // An interrupted ask (the tool call was aborted) is answered by nobody:
+        // tell clients the request is gone so they stop showing the prompt.
+        Effect.onInterrupt(() =>
+          pending.has(id)
+            ? events.publish(Event.Replied, { sessionID: info.sessionID, requestID: id, reply: "reject" })
+            : Effect.void,
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            pending.delete(id)
+          }),
+        ),
       )
     })
 
