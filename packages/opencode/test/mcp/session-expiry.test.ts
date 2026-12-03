@@ -118,3 +118,55 @@ it.effect("sessionExpiryFetch leaves other 400s and session-less requests alone"
     (server) => Effect.sync(() => server.stop(true)),
   ),
 )
+
+it.instance("a server that refuses a just-refreshed token reports needs_auth, not failed", () =>
+  Effect.gen(function* () {
+    const seen = { refreshes: 0 }
+    const server = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          port: 0,
+          async fetch(request) {
+            const url = new URL(request.url)
+            const origin = url.origin
+            if (url.pathname.startsWith("/.well-known/oauth-protected-resource"))
+              return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] })
+            if (url.pathname === "/.well-known/oauth-authorization-server")
+              return Response.json({
+                issuer: origin,
+                authorization_endpoint: `${origin}/authorize`,
+                token_endpoint: `${origin}/token`,
+                response_types_supported: ["code"],
+                grant_types_supported: ["authorization_code", "refresh_token"],
+                token_endpoint_auth_methods_supported: ["none"],
+                code_challenge_methods_supported: ["S256"],
+              })
+            if (url.pathname === "/token") {
+              seen.refreshes++
+              return Response.json({ access_token: "refreshed", refresh_token: "refresh-2", token_type: "Bearer" })
+            }
+            if (request.method !== "POST") return new Response(null, { status: 405 })
+            // Every token is refused, the refreshed one included.
+            return new Response("Unauthorized", {
+              status: 401,
+              headers: {
+                "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+              },
+            })
+          },
+        }),
+      ),
+      (server) => Effect.sync(() => server.stop(true)),
+    )
+    const url = new URL("/mcp", server.url).toString()
+    const auth = yield* McpAuth.Service
+    yield* auth.updateClientInfo("refused", { clientId: "client" }, url)
+    yield* auth.updateTokens("refused", { accessToken: "stale", refreshToken: "refresh-1" }, url)
+
+    const mcp = yield* MCP.Service
+    const result = yield* mcp.add("refused", { type: "remote", url })
+
+    expect(seen.refreshes).toBeGreaterThan(0)
+    expect((result.status as Record<string, { status: string }>)["refused"]).toEqual({ status: "needs_auth" })
+  }),
+)
