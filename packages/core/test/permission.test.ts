@@ -102,6 +102,56 @@ function waitForRequest() {
   })
 }
 
+describe("PermissionV2.isActionDenied", () => {
+  const rule = (action: string, resource: string, effect: PermissionV2.Rule["effect"]): PermissionV2.Rule => ({
+    action,
+    resource,
+    effect,
+  })
+
+  test("never reports an action as denied when evaluate leaves a resource reachable", () => {
+    const cases = [
+      { action: "skill", witness: "any", rulesets: [[]] },
+      { action: "bash", witness: "abc", rulesets: [[rule("bash", "?", "deny")]] },
+      {
+        action: "skill",
+        witness: "browser",
+        rulesets: [[rule("skill", "*", "deny"), rule("skill", "browser", "ask")]],
+      },
+      {
+        action: "bash",
+        witness: "abcde",
+        rulesets: [[rule("bash", "*", "deny"), rule("bash", "ab*", "allow"), rule("bash", "ab?", "deny")]],
+      },
+      {
+        action: "skill",
+        witness: "browser",
+        rulesets: [[rule("skill", "*", "deny"), rule("skill", "browser", "deny")], [rule("skill", "browser", "allow")]],
+      },
+    ]
+
+    for (const item of cases) {
+      expect(PermissionV2.evaluate(item.action, item.witness, ...item.rulesets).effect).not.toBe("deny")
+      expect(PermissionV2.isActionDenied(item.action, ...item.rulesets)).toBe(false)
+    }
+  })
+
+  test("reports an action as denied when a blanket deny is only followed by narrow denies", () => {
+    const cases = [
+      {
+        action: "skill",
+        rules: [rule("skill", "*", "deny"), rule("browser", "*", "deny"), rule("skill", "browser", "deny")],
+      },
+      { action: "shell", rules: [rule("*", "*", "deny"), rule("shell", "git *", "deny")] },
+      { action: "skill", rules: [rule("skill", "browser", "allow"), rule("skill", "*", "deny")] },
+    ]
+
+    for (const item of cases) {
+      expect(PermissionV2.isActionDenied(item.action, item.rules)).toBe(true)
+    }
+  })
+})
+
 test("PermissionV2.site saves a web URL's site as written, and only the URL itself when its site isn't plain", () => {
   expect(PermissionV2.site("https://opencode.ai/docs/x?y#z")).toEqual(["https://opencode.ai", "https://opencode.ai/*"])
   expect(PermissionV2.site("HTTPS://OpenCode.ai:8443")).toEqual([

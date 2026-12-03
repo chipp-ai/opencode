@@ -99,6 +99,21 @@ export function evaluate(action: string, resource: string, ...rulesets: Permissi
   )
 }
 
+/**
+ * True when every resource for `action` is denied. Trailing narrow denies keep a blanket deny, while any later `allow`
+ * or `ask` keeps the action reachable. Looking only at the last matching rule missed `{"*": "deny", "rm *": "deny"}`:
+ * the tool stayed offered and every call was denied. Copied from upstream c7d0d38027 (#65899).
+ */
+export function isActionDenied(action: string, ...rulesets: Permission.Ruleset[]): boolean {
+  return rulesets
+    .flat()
+    .filter((rule) => Wildcard.match(action, rule.action))
+    .reduce((denied, rule) => {
+      if (rule.resource === "*") return rule.effect === "deny"
+      return rule.effect === "deny" ? denied : false
+    }, false)
+}
+
 export function merge(...rulesets: Permission.Ruleset[]): Permission.Ruleset {
   return rulesets.flat()
 }

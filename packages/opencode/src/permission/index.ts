@@ -209,14 +209,28 @@ export function merge(...rulesets: PermissionV1.Ruleset[]): PermissionV1.Rule[] 
   return rulesets.flat()
 }
 
+/**
+ * True when every pattern for `permission` is denied. A blanket deny stays a deny when only narrower denies follow it
+ * (`{"*": "deny", "rm *": "deny"}`), and any later `allow` or `ask` keeps the permission reachable. The last matching
+ * rule alone missed that case, so a tool the config fully denies was still offered and every call was refused.
+ * Adapted from upstream c7d0d38027 (#65899).
+ */
+export function isActionDenied(permission: string, ruleset: PermissionV1.Ruleset): boolean {
+  return ruleset
+    .filter((rule) => Wildcard.match(permission, rule.permission))
+    .reduce((denied, rule) => {
+      if (rule.pattern === "*") return rule.action === "deny"
+      return rule.action === "deny" ? denied : false
+    }, false)
+}
+
 export function disabled(tools: string[], ruleset: PermissionV1.Ruleset): Set<string> {
   const edits = ["edit", "write", "apply_patch"]
   const reads = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
   return new Set(
     tools.filter((tool) => {
       const permission = edits.includes(tool) ? "edit" : reads.includes(tool) ? "read" : tool
-      const rule = ruleset.findLast((rule) => Wildcard.match(permission, rule.permission))
-      return rule?.pattern === "*" && rule.action === "deny"
+      return isActionDenied(permission, ruleset)
     }),
   )
 }

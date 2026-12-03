@@ -540,6 +540,33 @@ test("disabled - wildcard permission denies all tools", () => {
   expect(result.has("read")).toBe(true)
 })
 
+test("disabled - blanket deny followed only by narrower denies still disables", () => {
+  // Upstream c7d0d38027: the last matching rule alone ("rm *" deny) left bash offered.
+  const result = Permission.disabled(
+    ["bash", "edit"],
+    [
+      { permission: "bash", pattern: "*", action: "deny" },
+      { permission: "bash", pattern: "rm *", action: "deny" },
+      { permission: "*", pattern: "*", action: "deny" },
+      { permission: "edit", pattern: "src/*", action: "deny" },
+    ],
+  )
+  expect(result.has("bash")).toBe(true)
+  expect(result.has("edit")).toBe(true)
+})
+
+test("disabled - an ask after a blanket deny keeps the tool", () => {
+  const result = Permission.disabled(
+    ["bash"],
+    [
+      { permission: "bash", pattern: "*", action: "deny" },
+      { permission: "bash", pattern: "git *", action: "ask" },
+      { permission: "bash", pattern: "rm *", action: "deny" },
+    ],
+  )
+  expect(result.has("bash")).toBe(false)
+})
+
 test("disabled - specific allow overrides wildcard deny", () => {
   const result = Permission.disabled(
     ["bash", "edit", "read"],
