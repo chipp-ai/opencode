@@ -12,6 +12,7 @@ import type {
   SessionMessage,
   SessionMessageAssistant,
   SessionMessageAssistantTool,
+  SessionInputAdmitted,
   SessionV2Info,
   ToolPart,
   UserMessage,
@@ -115,6 +116,32 @@ export function toV1Permission(request: PermissionV2Request): PermissionRequest 
 
 export function toV1Question(request: QuestionV2Request): QuestionRequest {
   return { id: request.id, sessionID: request.sessionID, questions: request.questions, tool: request.tool }
+}
+
+/**
+ * Append prompts the server admitted but has not promoted yet to a newest-first V2 transcript, as user
+ * messages after everything already there, so a message sent while the agent is busy is visible right away
+ * (the session view marks these rows QUEUED). Without this the TUI kept them only in `data.session.input`,
+ * which nothing but the `/queue` dialog renders, so a queued message was invisible until it ran.
+ * `inputs` is in promotion order (oldest first); an id already in the transcript is skipped, which covers
+ * the moment between `session.next.prompted` adding the message and the input leaving the store.
+ */
+export function withQueuedInputs(messages: SessionMessage[], inputs: SessionInputAdmitted[] | undefined) {
+  if (!inputs?.length) return messages
+  const present = new Set(messages.map((message) => message.id))
+  const queued = inputs
+    .filter((input) => !present.has(input.id))
+    .map(
+      (input): SessionMessage => ({
+        id: input.id,
+        type: "user",
+        text: input.prompt.text,
+        files: input.prompt.files,
+        agents: input.prompt.agents,
+        time: { created: input.timeCreated },
+      }),
+    )
+  return [...queued.toReversed(), ...messages]
 }
 
 /**

@@ -11,6 +11,7 @@ import {
   V2_UNAVAILABLE_COMMANDS,
   v2ContextUsage,
   v2SwitchPlan,
+  withQueuedInputs,
   type V2Switch,
 } from "../../src/util/v2-session"
 
@@ -341,6 +342,50 @@ describe("toV1Transcript", () => {
     const done = shell(3).parts.msg_sh[0]
     expect(done.type === "tool" && done.state.status === "completed" && done.state.metadata?.output).toBe("hi\n")
     expect(done.type === "tool" && done.state.status === "completed" && done.state.time).toEqual({ start: 2, end: 3 })
+  })
+})
+
+describe("withQueuedInputs", () => {
+  const input = (id: string, text: string, timeCreated: number) => ({
+    admittedSeq: timeCreated,
+    id,
+    sessionID: "ses_1",
+    prompt: { text },
+    delivery: "steer" as const,
+    timeCreated,
+  })
+  const running: SessionMessage[] = [
+    {
+      id: "msg_assistant",
+      type: "assistant",
+      agent: "build",
+      model,
+      content: [],
+      time: { created: 2 },
+    } as unknown as SessionMessage,
+    { id: "msg_first", type: "user", text: "first", time: { created: 1 } },
+  ]
+
+  test("returns the transcript unchanged when nothing is queued", () => {
+    expect(withQueuedInputs(running, undefined)).toBe(running)
+    expect(withQueuedInputs(running, [])).toBe(running)
+  })
+
+  test("renders admitted prompts after the running turn, oldest first", () => {
+    const projected = toV1Transcript({
+      sessionID: "ses_1",
+      directory: "/repo",
+      messages: withQueuedInputs(running, [input("msg_q1", "second", 3), input("msg_q2", "third", 4)]),
+      agent: "build",
+      model,
+    })
+    expect(projected.messages.map((message) => message.id)).toEqual(["msg_first", "msg_assistant", "msg_q1", "msg_q2"])
+    expect(projected.parts.msg_q1?.[0]).toMatchObject({ type: "text", text: "second" })
+  })
+
+  test("skips an input whose promoted message is already in the transcript", () => {
+    const promoted: SessionMessage[] = [{ id: "msg_q1", type: "user", text: "second", time: { created: 3 } }, ...running]
+    expect(withQueuedInputs(promoted, [input("msg_q1", "second", 3)])).toEqual(promoted)
   })
 })
 

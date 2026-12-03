@@ -81,6 +81,7 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { collapseToolOutput } from "../../util/collapse-tool-output"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { DialogRetryAction } from "../../component/dialog-retry-action"
+import { DialogQueuedInput } from "../../component/dialog-queued-input"
 import { getRevertDiffFiles } from "../../util/revert-diff"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
@@ -95,6 +96,7 @@ import {
   toV1Transcript,
   V2_UNAVAILABLE_COMMANDS,
   v2UnavailableMessage,
+  withQueuedInputs,
   type V2Marker,
   type V2TurnFailed,
 } from "../../util/v2-session"
@@ -262,7 +264,12 @@ export function Session() {
     if (!v2()) return
     // The JSON round-trip reads every nested field through the store proxy, so streaming deltas retrigger
     // this effect, and it detaches the copy so reconcile never shares nodes with the data store.
-    const source: SessionMessage[] = JSON.parse(JSON.stringify(data.session.message.list(route.sessionID) ?? []))
+    // Prompts admitted while the agent is busy are shown after the transcript until they are promoted
+    // (see withQueuedInputs); reading them here re-projects on admit, revise, withdraw and promote.
+    const source: SessionMessage[] = withQueuedInputs(
+      JSON.parse(JSON.stringify(data.session.message.list(route.sessionID) ?? [])),
+      JSON.parse(JSON.stringify(data.session.input.list(route.sessionID) ?? [])),
+    )
     const info = data.session.get(route.sessionID)
     const transcript = toV1Transcript({
       sessionID: route.sessionID,
@@ -287,6 +294,10 @@ export function Session() {
       })
       .finally(() => setLoadingOlder(false))
   }
+  // Ids of admitted prompts not yet promoted, rendered with the QUEUED badge whatever the turn's step state.
+  const queuedInputs = createMemo(
+    () => new Set(v2() ? (data.session.input.list(route.sessionID) ?? []).map((input) => input.id) : []),
+  )
   const markersAfter = (id: string) => (v2() ? v2Transcript.markers[id] : undefined) ?? []
   const messages = createMemo(() => (v2() ? v2Transcript.messages : (sync.data.message[route.sessionID] ?? [])))
   const partsFor = (messageID: string) => (v2() ? v2Transcript.parts[messageID] : sync.data.part[messageID]) ?? []
@@ -405,6 +416,9 @@ export function Session() {
           data.session.permission.refresh(sessionID),
           data.session.question.refresh(sessionID),
           data.session.status.refresh(sessionID),
+          // Prompts already waiting when the TUI opens the Session (another client sent them, or the TUI
+          // attached mid-turn) only arrive as admission events otherwise.
+          data.session.input.refresh(sessionID),
         ])
         setV2SessionID(sessionID)
       }
@@ -1184,7 +1198,8 @@ export function Session() {
         try {
           const sessionData = session()
           if (!sessionData) return
-          const sessionMessages = messages()
+          // Copy and export hold what ran; a still-queued prompt is left out.
+          const sessionMessages = messages().filter((message) => !queuedInputs().has(message.id))
           const transcript = formatTranscript(
             sessionData,
             sessionMessages.map((msg) => ({ info: msg, parts: partsFor(msg.id) })),
@@ -1214,7 +1229,8 @@ export function Session() {
         try {
           const sessionData = session()
           if (!sessionData) return
-          const sessionMessages = messages()
+          // Copy and export hold what ran; a still-queued prompt is left out.
+          const sessionMessages = messages().filter((message) => !queuedInputs().has(message.id))
 
           const defaultFilename = `session-${sessionData.id.slice(0, 8)}.md`
 
@@ -1553,6 +1569,10 @@ export function Session() {
                             index={index()}
                             onMouseUp={() => {
                               if (renderer.getSelection()?.getSelectedText()) return
+                              if (queuedInputs().has(message.id)) {
+                                dialog.replace(() => <DialogQueuedInput sessionID={route.sessionID} />)
+                                return
+                              }
                               if (v2()) {
                                 toast.show({
                                   message: v2UnavailableMessage("Message actions"),
@@ -1572,6 +1592,7 @@ export function Session() {
                             message={message as UserMessage}
                             parts={partsFor(message.id)}
                             pending={pending()}
+                            queued={queuedInputs().has(message.id)}
                           />
                         </Match>
                         <Match when={message.role === "assistant"}>
@@ -1679,6 +1700,8 @@ function UserMessage(props: {
   onMouseUp: () => void
   index: number
   pending?: number
+  /** A V2 prompt admitted while the agent was busy and not promoted yet. */
+  queued?: boolean
 }) {
   const ctx = use()
   const local = useLocal()
@@ -1696,7 +1719,9 @@ function UserMessage(props: {
   const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
   const { theme } = useTheme()
   const [hover, setHover] = createSignal(false)
-  const queued = createMemo(() => props.pending !== undefined && props.index > props.pending)
+  const queued = createMemo(
+    () => props.queued === true || (props.pending !== undefined && props.index > props.pending),
+  )
   const color = createMemo(() => local.agent.color(props.message.agent))
   const queuedFg = createMemo(() => selectedForeground(theme, color()))
   const metadataVisible = createMemo(() => queued() || ctx.showTimestamps())
