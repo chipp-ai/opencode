@@ -322,6 +322,47 @@ describe("ApplyPatchTool", () => {
     ),
   )
 
+  it.live("refuses to rewrite a file that is not valid UTF-8 and applies none of the patch", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        const utf8 = path.join(tmp.path, "a.txt")
+        const latin1 = path.join(tmp.path, "Invoice.java")
+        const doomed = path.join(tmp.path, "Old.java")
+        // "// Jos\u00e9" in Latin-1, far from the patched line (upstream b4d81f04ad).
+        const bytes = Buffer.concat([Buffer.from("// Jos\xe9\n", "latin1"), Buffer.from("int MAX = 10;\n")])
+        return Effect.promise(() =>
+          Promise.all([fs.writeFile(utf8, "before\n"), fs.writeFile(latin1, bytes), fs.writeFile(doomed, bytes)]),
+        ).pipe(
+          Effect.andThen(
+            withTool(tmp.path, (registry) =>
+              Effect.gen(function* () {
+                expect(
+                  yield* executeTool(
+                    registry,
+                    call(
+                      "*** Begin Patch\n*** Update File: a.txt\n@@\n-before\n+after\n*** Update File: Invoice.java\n@@\n-int MAX = 10;\n+int MAX = 25;\n*** End Patch",
+                    ),
+                  ),
+                ).toMatchObject({
+                  type: "error",
+                  value: expect.stringContaining("Invoice.java is not valid UTF-8."),
+                })
+                expect(yield* Effect.promise(() => fs.readFile(utf8, "utf8"))).toBe("before\n")
+                expect(yield* Effect.promise(() => fs.readFile(latin1))).toEqual(bytes)
+                // Deleting does not rewrite the bytes, so it stays allowed.
+                yield* executeTool(registry, call("*** Begin Patch\n*** Delete File: Old.java\n*** End Patch"))
+                expect(yield* exists(doomed)).toBe(false)
+              }),
+            ),
+          ),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
   it.live("rejects add hunks targeting an existing file without replacing it", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),

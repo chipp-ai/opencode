@@ -159,6 +159,37 @@ describe("EditTool", () => {
     ),
   )
 
+  it.live("refuses to rewrite a file that is not valid UTF-8", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        const target = path.join(tmp.path, "Invoice.java")
+        // "// Jos\u00e9" in Latin-1, far from the edited line (upstream b4d81f04ad).
+        const bytes = Buffer.concat([Buffer.from("// Jos\xe9\n", "latin1"), Buffer.from("int MAX = 10;\n")])
+        return Effect.promise(() => fs.writeFile(target, bytes)).pipe(
+          Effect.andThen(
+            withTool(tmp.path, (registry) =>
+              Effect.gen(function* () {
+                const result = yield* executeTool(
+                  registry,
+                  call({ path: "Invoice.java", oldString: "MAX = 10", newString: "MAX = 25" }),
+                )
+                expect(result).toMatchObject({
+                  type: "error",
+                  value: expect.stringContaining("Unable to edit Invoice.java: file is not valid UTF-8."),
+                })
+                expect(writes).toEqual([])
+                expect(yield* Effect.promise(() => fs.readFile(target))).toEqual(bytes)
+              }),
+            ),
+          ),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
   it.live("accepts an absolute file path inside the active Location", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),

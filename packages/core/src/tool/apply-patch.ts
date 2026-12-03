@@ -1,5 +1,6 @@
 export * as ApplyPatchTool from "./apply-patch"
 
+import { isUtf8 } from "node:buffer"
 import { ToolFailure } from "@opencode-ai/llm"
 import { FileDiff } from "@opencode-ai/schema/file-diff"
 import { createTwoFilesPatch, diffLines } from "diff"
@@ -143,6 +144,12 @@ const layer = Layer.effectDiscard(
                       prepared.push({ ...hunk, target, before, after: "" })
                       return
                     }
+                    // Decoding replaced invalid bytes with U+FFFD; writing that back would corrupt the file (upstream
+                    // b4d81f04ad, #64868).
+                    if (!isUtf8(source))
+                      return yield* new ToolFailure({
+                        message: `apply_patch verification failed: ${hunk.path} is not valid UTF-8. It was left unchanged because rewriting it as text would replace every byte that is not UTF-8 with U+FFFD; change it with a tool that preserves its bytes, or convert it to UTF-8 first`,
+                      })
                     const update = Patch.derive(hunk.path, hunk.chunks, original)
                     prepared.push({
                       ...hunk,
@@ -152,7 +159,7 @@ const layer = Layer.effectDiscard(
                       before,
                       after: update.content,
                     })
-                  }).pipe(Effect.mapError(() => fail(hunk.path)))
+                  }).pipe(Effect.mapError((error) => (error instanceof ToolFailure ? error : fail(hunk.path))))
                 }
 
                 const patchFiles = prepared.map(patchFile)

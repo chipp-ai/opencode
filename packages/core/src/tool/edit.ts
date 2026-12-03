@@ -6,6 +6,7 @@
  */
 export * as EditTool from "./edit"
 
+import { isUtf8 } from "node:buffer"
 import { ToolFailure } from "@opencode-ai/llm"
 import { FileDiff } from "@opencode-ai/schema/file-diff"
 import { createTwoFilesPatch, diffLines } from "diff"
@@ -51,6 +52,9 @@ const decodeUtf8 = (content: Uint8Array) => {
   const bom = content[0] === 0xef && content[1] === 0xbb && content[2] === 0xbf
   return { bom, content, text: new TextDecoder().decode(bom ? content.slice(3) : content) }
 }
+
+const INVALID_UTF8 =
+  "file is not valid UTF-8. It was left unchanged because rewriting it as text would replace every byte that is not UTF-8 with U+FFFD; change it with a tool that preserves its bytes, or convert it to UTF-8 first"
 
 const countOccurrences = (content: string, search: string) => {
   if (search === "") return content.length + 1
@@ -159,6 +163,10 @@ const layer = Layer.effectDiscard(
                   }),
                 )
                 const source = decodeUtf8(yield* unableToEdit(fs.readFile(target.canonical)))
+                // Decoding replaced invalid bytes with U+FFFD; writing that back would corrupt the file (upstream
+                // b4d81f04ad, #64868).
+                if (!isUtf8(source.content))
+                  return yield* new ToolFailure({ message: `Unable to edit ${input.path}: ${INVALID_UTF8}` })
                 const ending = detectLineEnding(source.text)
                 const oldString = convertToLineEnding(input.oldString, ending)
                 const newString = convertToLineEnding(input.newString, ending)

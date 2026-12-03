@@ -227,6 +227,31 @@ describe("tool.apply_patch freeform", () => {
     { git: true },
   )
 
+  it.instance("refuses to rewrite a file that is not valid UTF-8 and applies none of the patch", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const { ctx } = makeCtx()
+      const utf8 = path.join(test.directory, "a.txt")
+      const latin1 = path.join(test.directory, "Invoice.java")
+      // "// Jos\u00e9" in Latin-1, far from the patched line (upstream b4d81f04ad).
+      const bytes = Buffer.concat([Buffer.from("// Jos\xe9\n", "latin1"), Buffer.from("int MAX = 10;\n")])
+      yield* writeText(utf8, "before\n")
+      yield* Effect.promise(() => fs.writeFile(latin1, bytes))
+      yield* expectFailure(
+        execute(
+          {
+            patchText:
+              "*** Begin Patch\n*** Update File: a.txt\n@@\n-before\n+after\n*** Update File: Invoice.java\n@@\n-int MAX = 10;\n+int MAX = 25;\n*** End Patch",
+          },
+          ctx,
+        ),
+        "is not valid UTF-8",
+      )
+      expect(yield* readText(utf8)).toBe("before\n")
+      expect(yield* Effect.promise(() => fs.readFile(latin1))).toEqual(bytes)
+    }),
+  )
+
   it.instance("applies multiple hunks to one file", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance

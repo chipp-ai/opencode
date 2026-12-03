@@ -527,6 +527,21 @@ describe("tool.edit", () => {
     )
   })
 
+  describe("encoding", () => {
+    it.instance("refuses to rewrite a file that is not valid UTF-8", () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const filepath = path.join(test.directory, "Invoice.java")
+        // "// Jos\u00e9" in Latin-1, far from the edited line (upstream b4d81f04ad).
+        const bytes = Buffer.concat([Buffer.from("// Jos\xe9\n", "latin1"), Buffer.from("int MAX = 10;\n")])
+        yield* Effect.promise(() => fs.writeFile(filepath, bytes))
+        const error = yield* fail({ filePath: filepath, oldString: "MAX = 10", newString: "MAX = 25" })
+        expect(error.message).toContain("is not valid UTF-8")
+        expect(yield* Effect.promise(() => fs.readFile(filepath))).toEqual(bytes)
+      }),
+    )
+  })
+
   describe("concurrent editing", () => {
     it.instance("preserves concurrent edits to different sections of the same file", () =>
       Effect.gen(function* () {
