@@ -5,6 +5,10 @@ import type { TextareaRenderable } from "@opentui/core"
 import { selectedForeground, tint, useTheme } from "../../context/theme"
 import type { QuestionAnswer, QuestionRequest } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
+import { useSync } from "../../context/sync"
+import { useData } from "../../context/data"
+import { useToast } from "../../ui/toast"
+import { sendReply } from "../../util/request-reply"
 import { SplitBorder } from "../../ui/border"
 import { useTuiConfig } from "../../config"
 import { useBindings, useOpencodeModeStack } from "../../keymap"
@@ -18,6 +22,9 @@ export function QuestionPrompt(props: {
   v2?: boolean
 }) {
   const sdk = useSDK()
+  const sync = useSync()
+  const data = useData()
+  const toast = useToast()
   const { theme } = useTheme()
   const renderer = useRenderer()
   const tuiConfig = useTuiConfig()
@@ -50,20 +57,36 @@ export function QuestionPrompt(props: {
     return store.answers[store.tab]?.includes(value) ?? false
   })
 
+  // Await the reply: a 404 means the server no longer has the question, so drop it here instead of leaving a
+  // prompt that Enter and Escape cannot clear; any other failure is shown (upstream 047d434aa2).
+  function send(call: () => Promise<{ error?: unknown; response?: Response }>) {
+    void sendReply(call, {
+      gone: () => {
+        if (props.v2) data.session.question.remove(props.request.sessionID, props.request.id)
+        else sync.removeRequest("question", props.request.sessionID, props.request.id)
+      },
+      failed: (message) => toast.show({ variant: "error", message }),
+    })
+  }
+
   function reply(answers: QuestionAnswer[]) {
     if (props.v2) {
-      void sdk.client.v2.session.question.reply({
-        sessionID: props.request.sessionID,
-        requestID: props.request.id,
-        questionV2Reply: { answers },
-      })
+      send(() =>
+        sdk.client.v2.session.question.reply({
+          sessionID: props.request.sessionID,
+          requestID: props.request.id,
+          questionV2Reply: { answers },
+        }),
+      )
       return
     }
-    void sdk.client.question.reply({
-      requestID: props.request.id,
-      directory: props.directory,
-      answers,
-    })
+    send(() =>
+      sdk.client.question.reply({
+        requestID: props.request.id,
+        directory: props.directory,
+        answers,
+      }),
+    )
   }
 
   function submit() {
@@ -72,13 +95,17 @@ export function QuestionPrompt(props: {
 
   function reject() {
     if (props.v2) {
-      void sdk.client.v2.session.question.reject({ sessionID: props.request.sessionID, requestID: props.request.id })
+      send(() =>
+        sdk.client.v2.session.question.reject({ sessionID: props.request.sessionID, requestID: props.request.id }),
+      )
       return
     }
-    void sdk.client.question.reject({
-      requestID: props.request.id,
-      directory: props.directory,
-    })
+    send(() =>
+      sdk.client.question.reject({
+        requestID: props.request.id,
+        directory: props.directory,
+      }),
+    )
   }
 
   function pick(answer: string, custom: boolean = false) {

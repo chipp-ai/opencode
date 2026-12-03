@@ -564,6 +564,16 @@ export const {
     const result = {
       data: store,
       set: setStore,
+      /** Drop a V1 permission or question request the server no longer has (its reply answered 404). */
+      removeRequest(kind: "permission" | "question", sessionID: string, requestID: string) {
+        const requests: { id: string }[] | undefined = store[kind][sessionID]
+        if (!requests) return
+        const match = search(requests, requestID, (r) => r.id)
+        if (!match.found) return
+        const drop = <T,>(draft: T[]) => void draft.splice(match.index, 1)
+        if (kind === "permission") setStore("permission", sessionID, produce(drop<PermissionRequest>))
+        else setStore("question", sessionID, produce(drop<QuestionRequest>))
+      },
       get status() {
         return store.status
       },

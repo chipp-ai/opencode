@@ -662,6 +662,10 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           list(sessionID: string) {
             return store.session.permission[sessionID]
           },
+          /** Drop a request the server no longer has (its reply answered 404). */
+          remove(sessionID: string, requestID: string) {
+            removeRequest("permission", sessionID, requestID)
+          },
           /** Pending requests for a session and its direct subagent sessions. */
           tree(sessionID: string) {
             return Object.values(store.session.permission)
@@ -695,6 +699,10 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         question: {
           list(sessionID: string) {
             return store.session.question[sessionID]
+          },
+          /** Drop a request the server no longer has (its reply answered 404). */
+          remove(sessionID: string, requestID: string) {
+            removeRequest("question", sessionID, requestID)
           },
           /** Pending requests for a session and its direct subagent sessions. */
           tree(sessionID: string) {

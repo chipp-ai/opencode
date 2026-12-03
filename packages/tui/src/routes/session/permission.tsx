@@ -8,6 +8,9 @@ import type { Part, PermissionRequest } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
 import { SplitBorder } from "../../ui/border"
 import { useSync } from "../../context/sync"
+import { useData } from "../../context/data"
+import { useToast } from "../../ui/toast"
+import { sendReply } from "../../util/request-reply"
 import { useProject } from "../../context/project"
 import { filetype } from "../../util/filetype"
 import { Locale } from "../../util/locale"
@@ -119,6 +122,8 @@ export function PermissionPrompt(props: {
   const sdk = useSDK()
   const project = useProject()
   const sync = useSync()
+  const data = useData()
+  const toast = useToast()
   const [store, setStore] = createStore({
     stage: "permission" as PermissionStage,
   })
@@ -126,22 +131,31 @@ export function PermissionPrompt(props: {
 
   const session = createMemo(() => sync.data.session.find((s) => s.id === props.request.sessionID))
 
+  // Await the reply: a 404 means the server no longer has the request, so drop it here instead of leaving a prompt
+  // that cannot be answered; any other failure is shown (upstream 047d434aa2).
   function reply(value: "once" | "always" | "reject", message?: string) {
-    if (props.v2) {
-      void sdk.client.v2.session.permission.reply({
-        sessionID: props.request.sessionID,
-        requestID: props.request.id,
-        reply: value,
-        message,
-      })
-      return
-    }
-    void sdk.client.permission.reply({
-      reply: value,
-      requestID: props.request.id,
-      directory: props.directory,
-      message,
-      workspace: project.workspace.current(),
+    const call = props.v2
+      ? () =>
+          sdk.client.v2.session.permission.reply({
+            sessionID: props.request.sessionID,
+            requestID: props.request.id,
+            reply: value,
+            message,
+          })
+      : () =>
+          sdk.client.permission.reply({
+            reply: value,
+            requestID: props.request.id,
+            directory: props.directory,
+            message,
+            workspace: project.workspace.current(),
+          })
+    void sendReply(call, {
+      gone: () => {
+        if (props.v2) data.session.permission.remove(props.request.sessionID, props.request.id)
+        else sync.removeRequest("permission", props.request.sessionID, props.request.id)
+      },
+      failed: (message) => toast.show({ variant: "error", message }),
     })
   }
 
