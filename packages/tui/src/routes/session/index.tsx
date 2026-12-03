@@ -69,6 +69,7 @@ import { useEpilogue } from "../../context/epilogue"
 import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
 import { QuestionPrompt } from "./question"
+import { shownRequest } from "../../util/shown-request"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import * as Model from "../../util/model"
 import { formatTranscript } from "../../util/transcript"
@@ -330,6 +331,17 @@ export function Session() {
     if (v2()) return data.session.question.tree(route.sessionID).map(toV1Question)
     return children().flatMap((x) => sync.data.question[x.id] ?? [])
   })
+  // The shown request stays until it is answered or withdrawn. Requests are sorted by id, so a newer one (a root
+  // session's while a subagent's is shown) could otherwise become [0] under a mounted prompt, which keeps its own
+  // state (tab, answers, stage) and would reply to the new request with answers meant for the old one. The prompts
+  // below are keyed by id, so their state resets only when the shown request really changes; V2 rebuilds the
+  // request objects on every recompute, so the id is the identity. Adapted from upstream 32f694892e (#66795).
+  const promptedPermission = createMemo((previous?: ReturnType<typeof permissions>[number]) =>
+    shownRequest(permissions(), previous),
+  )
+  const promptedQuestion = createMemo((previous?: ReturnType<typeof questions>[number]) =>
+    shownRequest(questions(), previous),
+  )
   const visible = createMemo(() => !session()?.parentID && permissions().length === 0 && questions().length === 0)
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
@@ -1609,20 +1621,31 @@ export function Session() {
                 </For>
               </scrollbox>
               <box flexShrink={0}>
-                <Show when={permissions().length > 0}>
-                  <PermissionPrompt
-                    request={permissions()[0]}
-                    directory={sync.session.get(permissions()[0].sessionID)?.directory}
-                    v2={v2()}
-                    parts={v2() ? partsFor : undefined}
-                  />
+                <Show when={promptedPermission()?.id} keyed>
+                  {(_) => {
+                    // Read once per id: a request does not change after it is asked.
+                    const request = promptedPermission()
+                    return request ? (
+                      <PermissionPrompt
+                        request={request}
+                        directory={sync.session.get(request.sessionID)?.directory}
+                        v2={v2()}
+                        parts={v2() ? partsFor : undefined}
+                      />
+                    ) : null
+                  }}
                 </Show>
-                <Show when={permissions().length === 0 && questions().length > 0}>
-                  <QuestionPrompt
-                    request={questions()[0]}
-                    directory={sync.session.get(questions()[0].sessionID)?.directory}
-                    v2={v2()}
-                  />
+                <Show when={permissions().length === 0 ? promptedQuestion()?.id : undefined} keyed>
+                  {(_) => {
+                    const request = promptedQuestion()
+                    return request ? (
+                      <QuestionPrompt
+                        request={request}
+                        directory={sync.session.get(request.sessionID)?.directory}
+                        v2={v2()}
+                      />
+                    ) : null
+                  }}
                 </Show>
                 <Show when={session()?.parentID}>
                   <SubagentFooter />
@@ -1719,9 +1742,7 @@ function UserMessage(props: {
   const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
   const { theme } = useTheme()
   const [hover, setHover] = createSignal(false)
-  const queued = createMemo(
-    () => props.queued === true || (props.pending !== undefined && props.index > props.pending),
-  )
+  const queued = createMemo(() => props.queued === true || (props.pending !== undefined && props.index > props.pending))
   const color = createMemo(() => local.agent.color(props.message.agent))
   const queuedFg = createMemo(() => selectedForeground(theme, color()))
   const metadataVisible = createMemo(() => queued() || ctx.showTimestamps())
