@@ -161,6 +161,29 @@ export function closeMcpClient(client: MCPClient) {
   })
 }
 
+// A streamable-HTTP server that restarted no longer knows our session. The SDK reinitializes and resends once only on
+// a 404; servers built on the SDK's documented session-map pattern (and others) answer 400 instead. Those bodies say
+// the server refused the request before running it, so resending after a reconnect is safe.
+const SESSION_GONE = ["No valid session ID provided", "Server not initialized"]
+
+/**
+ * `fetch` for StreamableHTTPClientTransport: turns a 400 that says the session is unknown into the 404 the SDK
+ * recovers from (reinitialize, then send the request once more). Only POSTs that carried a session id are rewritten,
+ * so a first `initialize` refused with 400 still fails as before. Adapted from upstream 270b872ce6 (#67897); the
+ * resend-only-when-refused rule follows 41156adc08 (#68053).
+ */
+export const sessionExpiryFetch = async (url: string | URL, init?: RequestInit): Promise<Response> => {
+  const response = await fetch(url, init)
+  if (response.status !== 400 || init?.method !== "POST") return response
+  if (!new Headers(init.headers).has("mcp-session-id")) return response
+  const text = await response
+    .clone()
+    .text()
+    .catch(() => "")
+  if (!SESSION_GONE.some((marker) => text.includes(marker))) return response
+  return new Response(text, { status: 404, statusText: "Not Found", headers: { "content-type": "text/plain" } })
+}
+
 // Store transports for OAuth servers to allow finishing auth
 type TransportWithAuth = StreamableHTTPClientTransport | SSEClientTransport
 const pendingOAuthTransports = new Map<string, { transport: TransportWithAuth; provider?: McpOAuthPendingProvider }>()
@@ -327,6 +350,7 @@ const layer = Layer.effect(
           transport: new StreamableHTTPClientTransport(url, {
             authProvider,
             requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
+            fetch: sessionExpiryFetch,
           }),
         },
         {
@@ -905,6 +929,7 @@ const layer = Layer.effect(
       const transport = new StreamableHTTPClientTransport(url, {
         authProvider,
         requestInit: mcpConfig.headers ? { headers: mcpConfig.headers } : undefined,
+        fetch: sessionExpiryFetch,
       })
       const directory = yield* InstanceState.directory
 
