@@ -499,6 +499,19 @@ it.instance("tools() prefixes sanitized server and tool names", () =>
   }),
 )
 
+it.instance("local stdio server that writes 16 MB to stderr still connects", () =>
+  Effect.gen(function* () {
+    const mcp = yield* MCP.Service
+    const result = yield* mcp.add("noisy-stdio", {
+      type: "local",
+      command: [process.execPath, stdioFixture, "--noisy-stderr"],
+      timeout: 10_000,
+    })
+    expect(statusName(result.status, "noisy-stdio")).toBe("connected")
+    expect(Object.keys(yield* mcp.tools())).toContain("noisy-stdio_current_directory")
+  }),
+)
+
 it.instance("local stdio timeout terminates the real server process", () =>
   Effect.gen(function* () {
     const test = yield* TestInstance

@@ -1,4 +1,5 @@
 import path from "node:path"
+import type { Readable } from "node:stream"
 import { pathToFileURL } from "node:url"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
@@ -26,7 +27,7 @@ import { McpOAuthCallback } from "./oauth-callback"
 import { McpAuth } from "./auth"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { TuiEvent } from "@/server/tui-event"
-import { Cause, Effect, Exit, Layer, Context, Schema, Stream } from "effect"
+import { Cause, Effect, Exit, Layer, Context, LogLevel, References, Schema, Stream } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
@@ -36,6 +37,37 @@ import { McpEvent } from "@opencode-ai/schema/mcp-event"
 import { McpBrowser } from "./browser"
 
 const DEFAULT_TIMEOUT = 30_000
+const STDERR_LOG_LIMIT = 4_000
+
+/**
+ * Read a local MCP server's stderr to the end. Must be called before `start()`: the SDK returns
+ * its PassThrough immediately, and a flowing reader keeps the child's pipe empty. When debug
+ * logging is on, each chunk is logged (capped); otherwise it is discarded, so a chatty server
+ * costs nothing per write.
+ */
+export function drainStderr(
+  transport: Pick<StdioClientTransport, "stderr">,
+  key: string,
+  context: Context.Context<never>,
+) {
+  // Typed as the base Stream; with stderr "pipe" it is the SDK's PassThrough.
+  const stream = transport.stderr as Readable | null
+  if (!stream) return
+  stream.on("error", () => {})
+  const level = Context.get(context, References.MinimumLogLevel)
+  if (LogLevel.isGreaterThan(level, "Debug")) {
+    stream.resume()
+    return
+  }
+  const runFork = Effect.runForkWith(context)
+  stream.on("data", (chunk: string | Buffer) => {
+    const text = chunk.toString().trimEnd()
+    if (!text) return
+    const output = text.length > STDERR_LOG_LIMIT ? text.slice(0, STDERR_LOG_LIMIT) + "..." : text
+    runFork(Effect.logDebug("mcp stderr", { key, output }))
+  })
+}
+
 const CLIENT_OPTIONS = {
   capabilities: {
     // https://github.com/anomalyco/opencode/issues/11948
@@ -378,6 +410,10 @@ const layer = Layer.effect(
           ...mcp.environment,
         },
       })
+      // The SDK pipes the server's stderr into a PassThrough and nothing else reads it. Once that
+      // buffer fills, a chatty server blocks on its next stderr write and every call to it hangs.
+      // Drain it into debug logs (adapted from upstream dd1418bd8d, #66685).
+      drainStderr(transport, key, yield* Effect.context())
 
       const connectTimeout = mcp.timeout ?? DEFAULT_TIMEOUT
       return yield* connectTransport(transport, connectTimeout).pipe(

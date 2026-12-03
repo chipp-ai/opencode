@@ -18,6 +18,12 @@ A full re-base onto upstream is its own project: diff behavior and stored data f
 
 ## Implemented
 
+### Selective upstream hardening (2026-12-03)
+
+Ports from upstream `dev` at `4c300d887d`, chosen in [the 2026-12-03 review](specs/upstream-review-2026-12-03.md). Upstream's code for these lives in packages this tree does not have (`core`/`server`/`cli` split, McpPool, the V2-only app), so each one is an adapted port, one commit per fix, with the upstream sha in the commit body.
+
+- **Local MCP server stderr is drained (upstream `dd1418bd8d`, #66685):** `connectLocal` asked the SDK for `stderr: "pipe"` and nothing read it. Once the PassThrough and the OS pipe filled (about 500 KB), a chatty stdio server blocked on its next stderr write and every call to it hung. `drainStderr` (`packages/opencode/src/mcp/index.ts`) reads the stream from the start: with debug logging on, each chunk goes to `log.debug` (`mcp stderr`, capped at 4,000 characters); otherwise it is discarded. Test: `test/mcp/lifecycle.test.ts` "local stdio server that writes 16 MB to stderr still connects" (fails on the old code with the server never answering initialize).
+
 ### TUI shows messages queued while the agent works (2026-12-03)
 
 In a V2 session, a message sent while a turn ran was admitted by the server (`session.next.prompt.admitted`) and held until the runner promoted it, but the TUI never drew it: the data store kept admitted prompts in `data.session.input`, which only the `/queue` dialog reads, and the transcript the session view renders (`toV1Transcript` over `data.session.message`) holds promoted messages only. The QUEUED badge in `UserMessage` came from the V1 rule (a user message after the running assistant message), which a V2 queued prompt never met because it was not in the list. The message looked lost until the running step ended.
