@@ -94,8 +94,7 @@ export function QuestionPrompt(props: {
       reply([[answer]])
       return
     }
-    setStore("tab", store.tab + 1)
-    setStore("selected", 0)
+    selectTab(store.tab + 1)
   }
 
   function toggle(answer: string) {
@@ -113,9 +112,15 @@ export function QuestionPrompt(props: {
     setStore("selected", index)
   }
 
+  // Every tab change leaves custom-answer editing. `editing` is not per tab, and only
+  // the edit keybindings (escape/return) cleared it, so a mouse click on another tab or
+  // on an option while typing a custom answer carried it over. On the Confirm tab that
+  // left no keybinding set enabled (the edit set needs !confirm(), the main set needs
+  // !editing): Enter and Escape did nothing and the question stayed pending.
   function selectTab(index: number) {
     setStore("tab", index)
     setStore("selected", 0)
+    setStore("editing", false)
   }
 
   function selectOption() {
@@ -229,7 +234,9 @@ export function QuestionPrompt(props: {
 
     return {
       mode: QUESTION_MODE,
-      enabled: !store.editing,
+      // The complement of the edit set's `store.editing && !confirm()`, so exactly one
+      // set is always live and the Confirm tab can always submit or dismiss.
+      enabled: !store.editing || confirm(),
       commands: [
         {
           name: "app.exit",
