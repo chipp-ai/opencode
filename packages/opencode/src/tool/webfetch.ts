@@ -5,6 +5,7 @@ import * as Tool from "./tool"
 import TurndownService from "turndown"
 import DESCRIPTION from "./webfetch.txt"
 import { isImageAttachment } from "@/util/media"
+import { PermissionV2 } from "@opencode-ai/core/permission"
 
 const MAX_RESPONSE_SIZE = 5 * 1024 * 1024 // 5MB
 const DEFAULT_TIMEOUT = 30 * 1000 // 30 seconds
@@ -39,7 +40,9 @@ export const WebFetchTool = Tool.define(
           yield* ctx.ask({
             permission: "webfetch",
             patterns: [params.url],
-            always: ["*"],
+            // "Allow always" saves the URL's site, never every URL: `*` let one approval permit
+            // every later fetch, an exfiltration path for injected instructions (upstream c6df401531).
+            always: PermissionV2.site(params.url),
             metadata: {
               url: params.url,
               format: params.format,

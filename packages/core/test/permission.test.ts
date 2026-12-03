@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { Cause, Deferred, Effect, Fiber, Layer } from "effect"
 import { AgentV2 } from "@opencode-ai/core/agent"
 import { Database } from "@opencode-ai/core/database/database"
@@ -101,6 +101,29 @@ function waitForRequest() {
     return { service, fiber, request }
   })
 }
+
+test("PermissionV2.site saves a web URL's site as written, and only the URL itself when its site isn't plain", () => {
+  expect(PermissionV2.site("https://opencode.ai/docs/x?y#z")).toEqual(["https://opencode.ai", "https://opencode.ai/*"])
+  expect(PermissionV2.site("HTTPS://OpenCode.ai:8443")).toEqual([
+    "HTTPS://OpenCode.ai:8443",
+    "HTTPS://OpenCode.ai:8443/*",
+  ])
+  // URL parsers end the site at a backslash, so this goes to evil.com.
+  expect(PermissionV2.site("https://evil.com\\@opencode.ai/x")).toEqual(["https://evil.com", "https://evil.com/*"])
+  for (const url of ["https://opencode.ai@evil.com/x", "https://opencode.ai\t.evil.com/", "ftp://opencode.ai/x"])
+    expect(PermissionV2.site(url)).toEqual([url])
+  for (const url of ["https://*/x", "https://*.com/x", "https://opencode.ai@evil.com/x?y"])
+    expect(PermissionV2.site(url)).toEqual([])
+  // The saved rule allows the site and nothing else.
+  const rules = PermissionV2.site("https://opencode.ai/docs").map((resource) => ({
+    action: "webfetch",
+    resource,
+    effect: "allow" as const,
+  }))
+  expect(PermissionV2.evaluate("webfetch", "https://opencode.ai/other", rules).effect).toBe("allow")
+  expect(PermissionV2.evaluate("webfetch", "https://evil.com/x", rules).effect).toBe("ask")
+  expect(PermissionV2.evaluate("webfetch", "https://opencode.ai.evil.com/x", rules).effect).toBe("ask")
+})
 
 describe("PermissionV2", () => {
   it.effect("returns the evaluated effect and only queues prompts", () =>

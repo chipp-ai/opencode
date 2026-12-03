@@ -100,7 +100,13 @@ describe("WebFetchTool registration", () => {
         },
       })
       expect(assertions).toMatchObject([
-        { sessionID, action: "webfetch", resources: [url], save: ["*"], metadata: { url, format: "text", timeout: 4 } },
+        {
+          sessionID,
+          action: "webfetch",
+          resources: [url],
+          save: ["http://example.com", "http://example.com/*"],
+          metadata: { url, format: "text", timeout: 4 },
+        },
       ])
       expect(requests).toMatchObject([{ url, headers: { accept: expect.stringContaining("text/plain;q=1.0") } }])
     }),
@@ -117,7 +123,13 @@ describe("WebFetchTool registration", () => {
         value: "hello",
       })
       expect(assertions).toMatchObject([
-        { sessionID, action: "webfetch", resources: [url], save: ["*"], metadata: { url, format: "text" } },
+        {
+          sessionID,
+          action: "webfetch",
+          resources: [url],
+          save: ["http://localhost", "http://localhost/*"],
+          metadata: { url, format: "text" },
+        },
       ])
       expect(requests.map((request) => request.url)).toEqual([url])
     }),
@@ -146,7 +158,13 @@ describe("WebFetchTool registration", () => {
             value: "redirected",
           })
           expect(assertions).toMatchObject([
-            { sessionID, action: "webfetch", resources: [url], save: ["*"], metadata: { url, format: "text" } },
+            {
+              sessionID,
+              action: "webfetch",
+              resources: [url],
+              save: [server.url.origin, `${server.url.origin}/*`],
+              metadata: { url, format: "text" },
+            },
             { sessionID, action: "webfetch", resources: [target], metadata: { url: target, format: "text" } },
           ])
         }),

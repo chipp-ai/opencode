@@ -44,6 +44,30 @@ const exec = Effect.fn("WebFetchToolTest.exec")(function* (args: Tool.InferParam
 })
 
 describe("tool.webfetch", () => {
+  it.instance('"Allow always" saves the fetched URL\'s site, not every URL', () =>
+    Effect.gen(function* () {
+      const asked: Array<{ patterns: readonly string[]; always: readonly string[] }> = []
+      yield* withFetch(
+        () => new Response("ok", { status: 200, headers: { "content-type": "text/plain" } }),
+        (url) =>
+          Effect.gen(function* () {
+            const info = yield* WebFetchTool
+            const tool = yield* info.init()
+            const target = new URL("/docs/page?x=1", url).toString()
+            yield* tool.execute(
+              { url: target, format: "text" },
+              {
+                ...ctx,
+                ask: (input: { patterns: readonly string[]; always: readonly string[] }) =>
+                  Effect.sync(() => void asked.push({ patterns: input.patterns, always: input.always })),
+              },
+            )
+            expect(asked).toEqual([{ patterns: [target], always: [url.origin, `${url.origin}/*`] }])
+          }),
+      )
+    }),
+  )
+
   it.instance("returns image responses as file attachments", () =>
     Effect.gen(function* () {
       const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])

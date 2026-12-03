@@ -173,7 +173,8 @@ const layer = Layer.effectDiscard(
                 permission.assert({
                   action: name,
                   resources: [url],
-                  save: ["*"],
+                  // "Allow always" saves this hop's site, never every URL (upstream c6df401531).
+                  save: PermissionV2.site(url),
                   metadata: { ...input, url },
                   sessionID: context.sessionID,
                   agent: context.agent,
