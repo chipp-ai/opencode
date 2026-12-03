@@ -74,13 +74,14 @@ describe("ProjectV2.resolve", () => {
     }),
   )
 
-  it.live("falls back to root commit when origin is missing", () =>
+  it.live("falls back to root commit when origin is missing and the cached id is corrupt", () =>
     Effect.gen(function* () {
       const tmp = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
         (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
       )
       yield* Effect.promise(() => initRepo(tmp.path, { commit: true }))
+      yield* Effect.promise(() => Bun.write(path.join(tmp.path, ".git", "opencode"), "\u0000".repeat(40)))
       const project = yield* ProjectV2.Service
 
       const result = yield* project.resolve(abs(tmp.path))
