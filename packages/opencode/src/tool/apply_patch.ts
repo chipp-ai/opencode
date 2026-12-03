@@ -1,6 +1,7 @@
 import * as path from "path"
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
+import { withFileLocks } from "./file-lock"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import { InstanceState } from "@/effect/instance-state"
@@ -54,214 +55,228 @@ export const ApplyPatchTool = Tool.define(
 
       const instance = yield* InstanceState.context
 
-      // Validate file paths and check permissions
-      const fileChanges: Array<{
-        filePath: string
-        oldContent: string
-        newContent: string
-        type: "add" | "update" | "delete" | "move"
-        movePath?: string
-        diff: string
-        additions: number
-        deletions: number
-        bom: boolean
-      }> = []
+      // Read, approve and write every touched file under the per-file locks edit and write also take, so a
+      // parallel edit or write of one of these files cannot land between our read and our write (upstream
+      // 9290af2178 locks its whole-file write the same way).
+      const lockedPaths = hunks.flatMap((hunk) => [
+        path.resolve(instance.directory, hunk.path),
+        ...(hunk.type === "update" && hunk.move_path ? [path.resolve(instance.directory, hunk.move_path)] : []),
+      ])
+      const { fileChanges, totalDiff, files } = yield* withFileLocks(lockedPaths)(
+        Effect.gen(function* () {
+          // Validate file paths and check permissions
+          const fileChanges: Array<{
+            filePath: string
+            oldContent: string
+            newContent: string
+            type: "add" | "update" | "delete" | "move"
+            movePath?: string
+            diff: string
+            additions: number
+            deletions: number
+            bom: boolean
+          }> = []
 
-      let totalDiff = ""
+          let totalDiff = ""
 
-      for (const hunk of hunks) {
-        const filePath = path.resolve(instance.directory, hunk.path)
-        yield* assertExternalDirectoryEffect(ctx, filePath)
+          for (const hunk of hunks) {
+            const filePath = path.resolve(instance.directory, hunk.path)
+            yield* assertExternalDirectoryEffect(ctx, filePath)
 
-        switch (hunk.type) {
-          case "add": {
-            const oldContent = ""
-            const newContent =
-              hunk.contents.length === 0 || hunk.contents.endsWith("\n") ? hunk.contents : `${hunk.contents}\n`
-            const next = Bom.split(newContent)
-            const diff = trimDiff(createTwoFilesPatch(filePath, filePath, oldContent, next.text))
+            switch (hunk.type) {
+              case "add": {
+                const oldContent = ""
+                const newContent =
+                  hunk.contents.length === 0 || hunk.contents.endsWith("\n") ? hunk.contents : `${hunk.contents}\n`
+                const next = Bom.split(newContent)
+                const diff = trimDiff(createTwoFilesPatch(filePath, filePath, oldContent, next.text))
 
-            let additions = 0
-            let deletions = 0
-            for (const change of diffLines(oldContent, next.text)) {
-              if (change.added) additions += change.count || 0
-              if (change.removed) deletions += change.count || 0
-            }
+                let additions = 0
+                let deletions = 0
+                for (const change of diffLines(oldContent, next.text)) {
+                  if (change.added) additions += change.count || 0
+                  if (change.removed) deletions += change.count || 0
+                }
 
-            fileChanges.push({
-              filePath,
-              oldContent,
-              newContent: next.text,
-              type: "add",
-              diff,
-              additions,
-              deletions,
-              bom: next.bom,
-            })
+                fileChanges.push({
+                  filePath,
+                  oldContent,
+                  newContent: next.text,
+                  type: "add",
+                  diff,
+                  additions,
+                  deletions,
+                  bom: next.bom,
+                })
 
-            totalDiff += diff + "\n"
-            break
-          }
+                totalDiff += diff + "\n"
+                break
+              }
 
-          case "update": {
-            // Check if file exists for update
-            const stats = yield* afs.stat(filePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
-            if (!stats || stats.type === "Directory") {
-              return yield* Effect.fail(
-                new Error(`apply_patch verification failed: Failed to read file to update: ${filePath}`),
-              )
-            }
+              case "update": {
+                // Check if file exists for update
+                const stats = yield* afs.stat(filePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
+                if (!stats || stats.type === "Directory") {
+                  return yield* Effect.fail(
+                    new Error(`apply_patch verification failed: Failed to read file to update: ${filePath}`),
+                  )
+                }
 
-            const source = yield* Bom.readFile(afs, filePath)
-            const oldContent = source.text
-            let newContent = oldContent
-            let bom = source.bom
+                const source = yield* Bom.readFile(afs, filePath)
+                const oldContent = source.text
+                let newContent = oldContent
+                let bom = source.bom
 
-            // Apply the update chunks to get new content
-            try {
-              const fileUpdate = Patch.deriveNewContentsFromChunks(
-                filePath,
-                hunk.chunks,
-                Bom.join(source.text, source.bom),
-              )
-              newContent = fileUpdate.content
-              bom = fileUpdate.bom
-            } catch (error) {
-              return yield* Effect.fail(new Error(`apply_patch verification failed: ${error}`))
-            }
+                // Apply the update chunks to get new content
+                try {
+                  const fileUpdate = Patch.deriveNewContentsFromChunks(
+                    filePath,
+                    hunk.chunks,
+                    Bom.join(source.text, source.bom),
+                  )
+                  newContent = fileUpdate.content
+                  bom = fileUpdate.bom
+                } catch (error) {
+                  return yield* Effect.fail(new Error(`apply_patch verification failed: ${error}`))
+                }
 
-            const diff = trimDiff(createTwoFilesPatch(filePath, filePath, oldContent, newContent))
+                const diff = trimDiff(createTwoFilesPatch(filePath, filePath, oldContent, newContent))
 
-            let additions = 0
-            let deletions = 0
-            for (const change of diffLines(oldContent, newContent)) {
-              if (change.added) additions += change.count || 0
-              if (change.removed) deletions += change.count || 0
-            }
+                let additions = 0
+                let deletions = 0
+                for (const change of diffLines(oldContent, newContent)) {
+                  if (change.added) additions += change.count || 0
+                  if (change.removed) deletions += change.count || 0
+                }
 
-            const destination = hunk.move_path ? path.resolve(instance.directory, hunk.move_path) : undefined
-            const movePath = destination !== filePath ? destination : undefined
-            yield* assertExternalDirectoryEffect(ctx, movePath)
+                const destination = hunk.move_path ? path.resolve(instance.directory, hunk.move_path) : undefined
+                const movePath = destination !== filePath ? destination : undefined
+                yield* assertExternalDirectoryEffect(ctx, movePath)
 
-            fileChanges.push({
-              filePath,
-              oldContent,
-              newContent,
-              type: movePath ? "move" : "update",
-              movePath,
-              diff,
-              additions,
-              deletions,
-              bom,
-            })
+                fileChanges.push({
+                  filePath,
+                  oldContent,
+                  newContent,
+                  type: movePath ? "move" : "update",
+                  movePath,
+                  diff,
+                  additions,
+                  deletions,
+                  bom,
+                })
 
-            totalDiff += diff + "\n"
-            break
-          }
+                totalDiff += diff + "\n"
+                break
+              }
 
-          case "delete": {
-            const source = yield* Bom.readFile(afs, filePath).pipe(
-              Effect.catch((error) =>
-                Effect.fail(
-                  new Error(
-                    `apply_patch verification failed: ${error instanceof Error ? error.message : String(error)}`,
+              case "delete": {
+                const source = yield* Bom.readFile(afs, filePath).pipe(
+                  Effect.catch((error) =>
+                    Effect.fail(
+                      new Error(
+                        `apply_patch verification failed: ${error instanceof Error ? error.message : String(error)}`,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            )
-            const contentToDelete = source.text
-            const deleteDiff = trimDiff(createTwoFilesPatch(filePath, filePath, contentToDelete, ""))
+                )
+                const contentToDelete = source.text
+                const deleteDiff = trimDiff(createTwoFilesPatch(filePath, filePath, contentToDelete, ""))
 
-            const deletions = contentToDelete.split("\n").length
+                const deletions = contentToDelete.split("\n").length
 
-            fileChanges.push({
-              filePath,
-              oldContent: contentToDelete,
-              newContent: "",
-              type: "delete",
-              diff: deleteDiff,
-              additions: 0,
-              deletions,
-              bom: source.bom,
-            })
+                fileChanges.push({
+                  filePath,
+                  oldContent: contentToDelete,
+                  newContent: "",
+                  type: "delete",
+                  diff: deleteDiff,
+                  additions: 0,
+                  deletions,
+                  bom: source.bom,
+                })
 
-            totalDiff += deleteDiff + "\n"
-            break
-          }
-        }
-      }
-
-      // Build per-file metadata for UI rendering (used for both permission and result)
-      const files = fileChanges.map((change) => ({
-        filePath: change.filePath,
-        relativePath: path.relative(instance.worktree, change.movePath ?? change.filePath).replaceAll("\\", "/"),
-        type: change.type,
-        patch: change.diff,
-        additions: change.additions,
-        deletions: change.deletions,
-        ...(change.movePath ? { movePath: change.movePath } : {}),
-      }))
-
-      // Check permissions if needed
-      const relativePaths = fileChanges.map((c) => path.relative(instance.worktree, c.filePath).replaceAll("\\", "/"))
-      yield* ctx.ask({
-        permission: "edit",
-        patterns: relativePaths,
-        always: ["*"],
-        metadata: {
-          filepath: relativePaths.join(", "),
-          diff: totalDiff,
-          files,
-        },
-      })
-
-      // Apply the changes
-      const updates: Array<{ file: string; event: "add" | "change" | "unlink" }> = []
-
-      for (const change of fileChanges) {
-        const edited = change.type === "delete" ? undefined : (change.movePath ?? change.filePath)
-        switch (change.type) {
-          case "add":
-            // Create parent directories (recursive: true is safe on existing/root dirs)
-
-            yield* afs.writeWithDirs(change.filePath, Bom.join(change.newContent, change.bom))
-            updates.push({ file: change.filePath, event: "add" })
-            break
-
-          case "update":
-            yield* afs.writeWithDirs(change.filePath, Bom.join(change.newContent, change.bom))
-            updates.push({ file: change.filePath, event: "change" })
-            break
-
-          case "move":
-            if (change.movePath) {
-              // Create parent directories (recursive: true is safe on existing/root dirs)
-
-              yield* afs.writeWithDirs(change.movePath!, Bom.join(change.newContent, change.bom))
-              yield* afs.remove(change.filePath)
-              updates.push({ file: change.filePath, event: "unlink" })
-              updates.push({ file: change.movePath, event: "add" })
+                totalDiff += deleteDiff + "\n"
+                break
+              }
             }
-            break
-
-          case "delete":
-            yield* afs.remove(change.filePath)
-            updates.push({ file: change.filePath, event: "unlink" })
-            break
-        }
-
-        if (edited) {
-          if (yield* format.file(edited)) {
-            yield* Bom.syncFile(afs, edited, change.bom)
           }
-          yield* events.publish(FileSystem.Event.Edited, { file: edited })
-        }
-      }
 
-      // Publish file change events
-      for (const update of updates) {
-        yield* events.publish(Watcher.Event.Updated, update)
-      }
+          // Build per-file metadata for UI rendering (used for both permission and result)
+          const files = fileChanges.map((change) => ({
+            filePath: change.filePath,
+            relativePath: path.relative(instance.worktree, change.movePath ?? change.filePath).replaceAll("\\", "/"),
+            type: change.type,
+            patch: change.diff,
+            additions: change.additions,
+            deletions: change.deletions,
+            ...(change.movePath ? { movePath: change.movePath } : {}),
+          }))
+
+          // Check permissions if needed
+          const relativePaths = fileChanges.map((c) =>
+            path.relative(instance.worktree, c.filePath).replaceAll("\\", "/"),
+          )
+          yield* ctx.ask({
+            permission: "edit",
+            patterns: relativePaths,
+            always: ["*"],
+            metadata: {
+              filepath: relativePaths.join(", "),
+              diff: totalDiff,
+              files,
+            },
+          })
+
+          // Apply the changes
+          const updates: Array<{ file: string; event: "add" | "change" | "unlink" }> = []
+
+          for (const change of fileChanges) {
+            const edited = change.type === "delete" ? undefined : (change.movePath ?? change.filePath)
+            switch (change.type) {
+              case "add":
+                // Create parent directories (recursive: true is safe on existing/root dirs)
+
+                yield* afs.writeWithDirs(change.filePath, Bom.join(change.newContent, change.bom))
+                updates.push({ file: change.filePath, event: "add" })
+                break
+
+              case "update":
+                yield* afs.writeWithDirs(change.filePath, Bom.join(change.newContent, change.bom))
+                updates.push({ file: change.filePath, event: "change" })
+                break
+
+              case "move":
+                if (change.movePath) {
+                  // Create parent directories (recursive: true is safe on existing/root dirs)
+
+                  yield* afs.writeWithDirs(change.movePath!, Bom.join(change.newContent, change.bom))
+                  yield* afs.remove(change.filePath)
+                  updates.push({ file: change.filePath, event: "unlink" })
+                  updates.push({ file: change.movePath, event: "add" })
+                }
+                break
+
+              case "delete":
+                yield* afs.remove(change.filePath)
+                updates.push({ file: change.filePath, event: "unlink" })
+                break
+            }
+
+            if (edited) {
+              if (yield* format.file(edited)) {
+                yield* Bom.syncFile(afs, edited, change.bom)
+              }
+              yield* events.publish(FileSystem.Event.Edited, { file: edited })
+            }
+          }
+
+          // Publish file change events
+          for (const update of updates) {
+            yield* events.publish(Watcher.Event.Updated, update)
+          }
+          return { fileChanges, totalDiff, files }
+        }),
+      )
 
       // Notify LSP of file changes and collect diagnostics
       for (const change of fileChanges) {

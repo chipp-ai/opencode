@@ -4,6 +4,8 @@ import fs from "fs/promises"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { EditTool } from "../../src/tool/edit"
+import { WriteTool } from "../../src/tool/write"
+import { ApplyPatchTool } from "../../src/tool/apply_patch"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
 import { LSP } from "@/lsp/lsp"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -570,5 +572,62 @@ describe("tool.edit", () => {
         expect(yield* load(filepath)).toBe("top = 1\nmiddle = keep\nbottom = 2\n")
       }),
     )
+
+    // Upstream 9290af2178: write and apply_patch take the edit lock, so neither can land between an edit's read and
+    // its write and be overwritten by the edit's stale copy.
+    for (const other of ["write", "apply_patch"] as const) {
+      it.instance(`${other} on the same file waits for an edit that is between its read and its write`, () =>
+        Effect.gen(function* () {
+          const test = yield* TestInstance
+          const filepath = path.join(test.directory, "race.txt")
+          yield* put(filepath, "one\n")
+
+          const editAsked = yield* Deferred.make<void>()
+          const releaseEdit = yield* Deferred.make<void>()
+          const edit = yield* run(
+            { filePath: filepath, oldString: "one", newString: "two" },
+            {
+              ...ctx,
+              ask: () => Deferred.succeed(editAsked, undefined).pipe(Effect.andThen(Deferred.await(releaseEdit))),
+            },
+          ).pipe(Effect.forkScoped)
+          yield* Deferred.await(editAsked)
+
+          const second =
+            other === "write"
+              ? WriteTool.pipe(
+                  Effect.flatMap((info) => info.init()),
+                  Effect.flatMap((tool) => tool.execute({ filePath: filepath, content: "three\n" }, ctx)),
+                  Effect.asVoid,
+                )
+              : ApplyPatchTool.pipe(
+                  Effect.flatMap((info) => info.init()),
+                  Effect.flatMap((tool) =>
+                    tool.execute(
+                      { patchText: "*** Begin Patch\n*** Update File: race.txt\n@@\n-one\n+three\n*** End Patch" },
+                      ctx,
+                    ),
+                  ),
+                  Effect.asVoid,
+                )
+          const secondFiber = yield* second.pipe(Effect.exit, Effect.forkScoped)
+          // Give the second call time to run; it must still be waiting for the edit's lock.
+          yield* Effect.promise(() => Bun.sleep(300))
+          expect(yield* load(filepath)).toBe("one\n")
+
+          yield* Deferred.succeed(releaseEdit, undefined)
+          yield* Fiber.join(edit)
+          const secondExit = yield* Fiber.join(secondFiber)
+          if (other === "write") {
+            expect(Exit.isSuccess(secondExit)).toBe(true)
+            expect(yield* load(filepath)).toBe("three\n")
+          } else {
+            // The patch was made against "one"; after the edit it no longer applies, and it must not undo the edit.
+            expect(Exit.isFailure(secondExit)).toBe(true)
+            expect(yield* load(filepath)).toBe("two\n")
+          }
+        }),
+      )
+    }
   })
 })
