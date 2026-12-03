@@ -18,6 +18,14 @@ A full re-base onto upstream is its own project: diff behavior and stored data f
 
 ## Implemented
 
+### TUI question prompt: Enter and Escape always work on the Confirm tab (2026-12-03)
+
+A multi-question prompt could get stuck: after "Type your own answer" was opened, a mouse click on another tab (or on an option) moved the prompt without leaving edit mode. On the Confirm tab neither keybinding set was enabled (the edit set needs `!confirm()`, the main set needed `!editing`), so Enter and Escape did nothing and the question stayed pending, blocking the agent.
+
+- **Fix:** `selectTab` (every tab change, including `pick` moving to the next question) clears `editing`, and the main set is enabled on `!editing || confirm()`, the exact complement of the edit set, so one set is always live. Text typed into an uncommitted custom answer is dropped when the tab changes, as Escape does.
+- **Verified:** reproduced on `0.0.0--202612022031` in a real TUI under tmux (key `3`, type, SGR mouse click on Confirm, then Enter and Escape: no effect, question still pending). The same steps on a build of this commit submit (Enter) and dismiss (Escape). Keyboard-only flows, `opencode attach`, `--mini` and the web app's question dock were checked against the same server and were not affected. `bun typecheck` clean in `packages/tui`.
+- **Where:** `packages/tui/src/routes/session/question.tsx`.
+
 ### Unanswered permission prompts and shell exit no longer hang a tool call (2026-12-02)
 
 A customer workspace server (headless, prompts answered from a web client) had bash parts "running" for hours. The command had not run: the shell tool's `external_directory` scan asked about the parent of the session directory, nobody answered, and aborting the session did not end the wait.
