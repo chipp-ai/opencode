@@ -54,6 +54,14 @@ A multi-question prompt could get stuck: after "Type your own answer" was opened
 - **Verified:** reproduced on `0.0.0--202612022031` in a real TUI under tmux (key `3`, type, SGR mouse click on Confirm, then Enter and Escape: no effect, question still pending). The same steps on a build of this commit submit (Enter) and dismiss (Escape). Keyboard-only flows, `opencode attach`, `--mini` and the web app's question dock were checked against the same server and were not affected. `bun typecheck` clean in `packages/tui`.
 - **Where:** `packages/tui/src/routes/session/question.tsx`.
 
+### A stopped first turn no longer aborts every later turn (2026-12-04)
+
+On ws-hunter, Hunter's chief of staff chat stopped answering: every turn, in every session, ended as `MessageAbortedError` within milliseconds until the server restarted. The first turn after a restart had been stopped (`POST /session/:id/abort`) while its first step was still building per-instance state (tool registry, MCP, plugins). `InstanceState` keeps that state in an Effect `ScopedCache`, which runs the lookup in the first caller's fiber and caches its exit with no expiry, so the interrupt itself was cached and returned to every later caller.
+
+- **An interrupted init is not kept:** `InstanceState.make` uses `ScopedCache.makeWith` with a `timeToLive` of zero for an interrupt-only exit, so the next caller runs init again. Successes and real failures are kept as before.
+- **A waiter retries once:** `InstanceState.get` looks up once more when it gets an interrupt-only cause (another caller's stop); a fiber that was itself interrupted stops at once on the retry.
+- **Where:** `packages/opencode/src/effect/instance-state.ts`.
+
 ### Unanswered permission prompts and shell exit no longer hang a tool call (2026-12-02)
 
 A customer workspace server (headless, prompts answered from a web client) had bash parts "running" for hours. The command had not run: the shell tool's `external_directory` scan asked about the parent of the session directory, nobody answered, and aborting the session did not end the wait.
