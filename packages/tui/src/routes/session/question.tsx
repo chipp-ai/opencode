@@ -1,5 +1,5 @@
 import { createStore } from "solid-js/store"
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
 import { useRenderer } from "@opentui/solid"
 import type { TextareaRenderable } from "@opentui/core"
 import { selectedForeground, tint, useTheme } from "../../context/theme"
@@ -8,6 +8,7 @@ import { useSDK } from "../../context/sdk"
 import { useSync } from "../../context/sync"
 import { useData } from "../../context/data"
 import { useToast } from "../../ui/toast"
+import { useDialog } from "../../ui/dialog"
 import { sendReply } from "../../util/request-reply"
 import { SplitBorder } from "../../ui/border"
 import { useTuiConfig } from "../../config"
@@ -29,6 +30,7 @@ export function QuestionPrompt(props: {
   const renderer = useRenderer()
   const tuiConfig = useTuiConfig()
   const modeStack = useOpencodeModeStack()
+  const dialog = useDialog()
 
   const questions = createMemo(() => props.request.questions)
   const single = createMemo(() => questions().length === 1 && questions()[0]?.multiple !== true)
@@ -173,7 +175,11 @@ export function QuestionPrompt(props: {
     pick(opt.label)
   }
 
-  onMount(() => {
+  // Claim the question keys only while no dialog is open. A dialog pushes "modal"; a question that arrived while
+  // one was open pushed its mode above it, so the dialog lost Enter, Escape and the arrows while the question,
+  // hidden behind it, took them. Re-pushed when the last dialog closes. Adapted from upstream 1e322a3a01 (#60365).
+  createEffect(() => {
+    if (dialog.stack.length > 0) return
     const popMode = modeStack.push(QUESTION_MODE)
     onCleanup(popMode)
   })
