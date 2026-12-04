@@ -13,6 +13,7 @@ import { makeEventListener } from "@solid-primitives/event-listener"
 import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { useServerSDK } from "@/context/server-sdk"
 import { ScopedKey } from "@/utils/server-scope"
+import { arrivalGuard, composing, lastKeyTime } from "./question-keys"
 
 const cache = new Map<string, { tab: number; answers: QuestionAnswer[]; custom: string[]; customOn: boolean[] }>()
 
@@ -195,8 +196,28 @@ export const SessionQuestionDock: Component<{ request: QuestionRequest; onSubmit
       if (raf !== undefined) cancelAnimationFrame(raf)
     })
 
+    if (root) guardArrival(root)
     focus(pickFocus())
   })
+
+  // Focus moves to the arriving question, but keys still being typed for the chat draft as it arrives (Cmd/Ctrl+Enter
+  // to send it included) answer nothing: each key closer than a pause to the one before is dropped, until a pause or a
+  // click. Adapted from upstream 3347afd09b and 929ab4252a.
+  const guardArrival = (el: HTMLElement) => {
+    const guard = arrivalGuard(lastKeyTime(), performance.now())
+    if (!guard.active) return
+    makeEventListener(el, "pointerdown", () => guard.release())
+    makeEventListener(
+      el,
+      "keydown",
+      (event) => {
+        if (!guard.drop(event, performance.now())) return
+        event.preventDefault()
+        event.stopPropagation()
+      },
+      { capture: true },
+    )
+  }
 
   createEffect(() => {
     const el = optionsRef
@@ -322,6 +343,8 @@ export const SessionQuestionDock: Component<{ request: QuestionRequest; onSubmit
 
   const nav = (event: KeyboardEvent) => {
     if (event.defaultPrevented) return
+    // Enter and Escape during IME composition belong to the composition (upstream 3347afd09b).
+    if (composing(event)) return
 
     if (event.key === "Escape") {
       event.preventDefault()
@@ -614,6 +637,7 @@ export const SessionQuestionDock: Component<{ request: QuestionRequest; onSubmit
                   rows={1}
                   disabled={sending()}
                   onKeyDown={(e) => {
+                    if (composing(e)) return
                     if (e.key === "Escape") {
                       e.preventDefault()
                       setStore("editing", false)
