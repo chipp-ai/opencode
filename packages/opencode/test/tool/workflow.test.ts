@@ -181,6 +181,20 @@ describe("tool.workflow", () => {
     }),
   )
 
+  it.instance("accepts args sent as a JSON string", () =>
+    Effect.gen(function* () {
+      const { notified, execute } = yield* harness()
+      yield* execute({
+        description: "string args",
+        script: "return await parallel(args.files.map((f) => () => agent(`read ${f}`)))",
+        args: '{"files":["a.ts","b.ts"]}',
+      })
+      const text = yield* Deferred.await(notified)
+      expect(text).toContain(`state="completed"`)
+      expect(text).toContain("read b.ts -> ok")
+    }),
+  )
+
   it.instance("caps the total number of agents; parallel turns failures into null", () =>
     Effect.gen(function* () {
       const { notified, stats, execute } = yield* harness()

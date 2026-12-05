@@ -1,6 +1,6 @@
 import * as Tool from "./tool"
 import DESCRIPTION from "./workflow.txt"
-import { Effect, Schema, Scope, Semaphore } from "effect"
+import { Effect, Option, Schema, Scope, Semaphore } from "effect"
 import { WorkflowSandbox } from "@opencode-ai/core/workflow/sandbox"
 import { BackgroundJob } from "@/background/job"
 import { Session } from "@/session/session"
@@ -126,7 +126,7 @@ export const WorkflowTool = Tool.define(
             phase: (title) => note(`== ${title} ==`),
             log: (message) => note(String(message)),
             budget: { total: null },
-            args: params.args,
+            args: parseArgs(params.args),
           }),
         catch: (error) => (error instanceof Error ? error : new Error(String(error))),
       }).pipe(
@@ -187,6 +187,14 @@ export const WorkflowTool = Tool.define(
     }
   }),
 )
+
+/** Models often send a JSON value for an untyped parameter as a string; the script wants the value. */
+function parseArgs(args: unknown) {
+  if (typeof args !== "string") return args
+  const trimmed = args.trim()
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return args
+  return Option.getOrElse(Schema.decodeUnknownOption(Schema.UnknownFromJsonString)(trimmed), () => args)
+}
 
 function clamp(value: number | undefined, fallback: number, max: number) {
   if (value === undefined || !Number.isFinite(value)) return fallback
