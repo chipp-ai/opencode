@@ -2511,3 +2511,116 @@ noLLMServer.instance(
     }),
   30_000,
 )
+
+// Subagent fork, worktree isolation and session messages through the real prompt loop.
+const asyncAgents = testEffect(
+  LayerNode.compile(LayerNode.group([promptRoot, testLLMServerNode]), [
+    [SessionSummary.node, summary],
+    [LSP.node, lsp],
+    [MCP.node, makeMcp()],
+    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
+  ]),
+)
+
+const syntheticText = (msgs: SessionV1.WithParts[]) =>
+  msgs.flatMap((msg) => msg.parts.flatMap((part) => (part.type === "text" && part.synthetic ? [part.text] : [])))
+
+asyncAgents.instance(
+  "a fork sees the parent's conversation and its report comes back as a notification",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Parent" })
+      yield* llm.tool("task", { description: "side check", prompt: "report the codeword", subagent_type: "fork" })
+      yield* llm.textMatch((hit) => JSON.stringify(hit.body).includes("<fork>"), "fork says PELICAN")
+      yield* user(chat.id, "remember the codeword PELICAN")
+
+      yield* prompt.loop({ sessionID: chat.id })
+
+      const injected = yield* pollWithTimeout(
+        Effect.gen(function* () {
+          const found = syntheticText(yield* sessions.messages({ sessionID: chat.id })).find((text) =>
+            text.includes("fork says PELICAN"),
+          )
+          return found
+        }),
+        "fork result was not injected",
+      )
+      expect(injected).toContain("Background task completed: side check")
+      const forkBody = (yield* llm.inputs).map((body) => JSON.stringify(body)).find((body) => body.includes("<fork>"))
+      expect(forkBody).toContain("remember the codeword PELICAN")
+      const [child] = yield* sessions.children(chat.id)
+      expect(child?.agent).toBe("build")
+    }),
+  30_000,
+)
+
+asyncAgents.instance(
+  "a subagent with worktree isolation edits a worktree, not the checkout",
+  () =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig(providerCfg)
+      // The worktree is a checkout of HEAD, so the provider config must be committed to reach it.
+      yield* Effect.promise(() => Bun.$`git add opencode.json && git commit -qm config`.cwd(dir).quiet())
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Parent" })
+      yield* llm.tool("task", {
+        description: "write fix",
+        prompt: "write fix.txt",
+        subagent_type: "general",
+        isolation: "worktree",
+      })
+      yield* llm.tool("write", { filePath: "fix.txt", content: "fixed" })
+      yield* llm.text("wrote fix.txt")
+      yield* llm.text("done")
+      yield* user(chat.id, "fix it in isolation")
+
+      yield* prompt.loop({ sessionID: chat.id })
+
+      const task = (yield* sessions.messages({ sessionID: chat.id }))
+        .flatMap((msg) => msg.parts)
+        .find((part): part is SessionV1.ToolPart => part.type === "tool" && part.tool === "task")
+      expect(task?.state.status).toBe("completed")
+      if (task?.state.status !== "completed") return
+      const worktree = String(task.state.metadata?.worktree)
+      expect(task.state.output).toContain(`<worktree path="${worktree}"`)
+      expect(yield* Effect.promise(() => Bun.file(path.join(worktree, "fix.txt")).text())).toBe("fixed")
+      expect(yield* Effect.promise(() => Bun.file(path.join(dir, "fix.txt")).exists())).toBe(false)
+      yield* Effect.promise(() => Bun.$`git worktree remove --force ${worktree}`.cwd(dir).quiet())
+    }),
+  { git: true },
+  30_000,
+)
+
+asyncAgents.instance(
+  "session_send leaves a message the target reads at its next turn",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const target = yield* sessions.create({ title: "Target" })
+      const sender = yield* sessions.create({ title: "Sender" })
+      yield* llm.tool("session_send", { session_id: target.id, message: "the deploy finished" })
+      yield* llm.text("sent")
+      yield* user(sender.id, "tell the other session")
+
+      yield* prompt.loop({ sessionID: sender.id })
+      const callsAfterSend = yield* llm.calls
+
+      const delivered = syntheticText(yield* sessions.messages({ sessionID: target.id }))
+      expect(delivered.join("\n")).toContain(`from_session="${sender.id}" from_title="Sender"`)
+      expect(delivered.join("\n")).toContain("the deploy finished")
+      expect(yield* llm.calls).toBe(callsAfterSend)
+
+      yield* llm.text("noted")
+      yield* user(target.id, "anything new?")
+      yield* prompt.loop({ sessionID: target.id })
+      const last = (yield* llm.inputs).map((body) => JSON.stringify(body)).at(-1)
+      expect(last).toContain("the deploy finished")
+    }),
+  30_000,
+)
