@@ -1388,7 +1388,7 @@ describe("tool.task", () => {
 
           expect(dirs).toHaveLength(1)
           expect(dirs[0]).not.toBe(here)
-          expect(dirs[0]).toBe(result.metadata.worktree)
+          expect(dirs).toEqual([result.metadata.worktree ?? ""])
           expect(result.output).toContain(`<worktree removed="true">`)
           expect(yield* exists(dirs[0]!)).toBe(false)
           const branches = yield* Effect.promise(() => $`git branch --list ${"opencode/task-*"}`.cwd(here).quiet().text())

@@ -1,0 +1,20 @@
+Run a deterministic multi-agent workflow: a short JavaScript script decides which subagents run, in what order and how many at once, instead of you dispatching them one by one. It runs in the background; you are notified with its result when it ends. Do not poll it.
+
+Use it for work with fixed stages or many similar agents: review then verify, one agent per file or item, a fix step after a check. For one or a few independent subagents, call task directly instead.
+
+The script is the body of an async function (use await and return). Globals:
+- agent(prompt, opts?) -> Promise<string>: runs one subagent and resolves to its final reply. opts: { subagent_type (default "general"), label, isolation: "worktree", repo }. Rejects if the subagent fails.
+- parallel([() => agent(...), ...]) -> Promise<array>: runs the thunks at once; a failed one becomes null.
+- pipeline(items, stage1, stage2, ...) -> Promise<array>: each item goes through the stages in order (stage(prev, item, index)), items run at once; a failed or null stage ends that item with null.
+- phase(title), log(message): progress lines, returned with the result.
+- args: the `args` value you pass.
+No filesystem, network, require, console, Date.now() or Math.random(); subagents do the real work. The return value (JSON) is the workflow's result, so return what you need (for example a short summary per item), not whole transcripts.
+
+At most `concurrency` subagents run at once (default 4, max 8) and `max_agents` run in total (default 20, max 100). A subagent in a workflow cannot start subagents or workflows of its own.
+
+Example:
+const files = args.files
+const reviews = await pipeline(files,
+  (_, f) => agent(`Review ${f} for bugs. Reply with a list of concrete issues, or "none".`, { label: `review ${f}` }),
+  (review, f) => review.trim() === "none" ? "none" : agent(`Check each issue below in ${f} and reply only with the ones that are real:\n${review}`, { label: `verify ${f}` }))
+return files.map((f, i) => ({ file: f, issues: reviews[i] }))

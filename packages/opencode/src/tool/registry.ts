@@ -10,6 +10,7 @@ import { GlobTool } from "./glob"
 import { GrepTool } from "./grep"
 import { ReadTool } from "./read"
 import { TaskTool } from "./task"
+import { WorkflowTool } from "./workflow"
 import { Database } from "@opencode-ai/core/database/database"
 import { TodoWriteTool } from "./todo"
 import { WebFetchTool } from "./webfetch"
@@ -104,6 +105,7 @@ const layer = Layer.effect(
 
     const invalid = yield* InvalidTool
     const task = yield* TaskTool
+    const workflowtool = yield* WorkflowTool
     const read = yield* ReadTool
     const question = yield* QuestionTool
     const todo = yield* TodoWriteTool
@@ -232,6 +234,7 @@ const layer = Layer.effect(
           edit: Tool.init(edit),
           write: Tool.init(writetool),
           task: Tool.init(task),
+          workflow: Tool.init(workflowtool),
           fetch: Tool.init(webfetch),
           todo: Tool.init(todo),
           search: Tool.init(websearch),
@@ -259,6 +262,9 @@ const layer = Layer.effect(
             tool.edit,
             tool.write,
             tool.task,
+            // Background subagents, forks and workflows all report back by notification, so one
+            // switch turns them on together.
+            ...(flags.experimentalBackgroundSubagents ? [tool.workflow] : []),
             tool.fetch,
             tool.todo,
             tool.search,
