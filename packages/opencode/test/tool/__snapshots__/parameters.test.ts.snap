@@ -313,12 +313,23 @@ exports[`tool parameters JSON Schema (wire shape) task 1`] = `
       "description": "A short (3-5 words) description of the task",
       "type": "string",
     },
+    "isolation": {
+      "description": "Set to "worktree" to run the subagent in a temporary git worktree on a new branch, so its file changes stay apart from your checkout. The result says where the changes are; a worktree with no changes is removed.",
+      "enum": [
+        "worktree",
+      ],
+      "type": "string",
+    },
     "model": {
       "description": "Override the subagent model for this invocation only (format: "provider/model-id", e.g. "anthropic/claude-sonnet-4"). Takes priority over the subagent's configured model. Requires the model_override permission.",
       "type": "string",
     },
     "prompt": {
       "description": "The task for the agent to perform",
+      "type": "string",
+    },
+    "repo": {
+      "description": "With isolation "worktree": the git repository (or a directory inside it) to make the worktree from. Defaults to the session directory.",
       "type": "string",
     },
     "subagent_type": {

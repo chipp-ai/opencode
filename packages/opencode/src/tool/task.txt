@@ -22,3 +22,4 @@ Usage notes:
 5. The agent's outputs should generally be trusted
 6. Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, web fetches, etc.), since it is not aware of the user's intent. Tell it how to verify its work if possible (e.g., relevant test commands).
 7. If the agent description mentions that it should be used proactively, then you should try your best to use it without the user having to ask for it first. Use your judgement.
+8. For a subagent that edits code, set isolation: "worktree" (and `repo` when the session directory is not the repository) so its changes land on their own branch in a temporary git worktree instead of your checkout. The result names the worktree and branch if anything changed; review and merge from there. Skip isolation for read-only work.

@@ -411,6 +411,19 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
 
 export type NotFound = NotFoundError
 
+export type ForkInput = {
+  sessionID: SessionID
+  messageID?: MessageID
+  /** A subagent fork (the task tool's `subagent_type: "fork"`) is a child of the session it copies. */
+  parentID?: SessionID
+  title?: string
+  agent?: string
+  permission?: PermissionV1.Ruleset
+  metadata?: typeof Metadata.Type
+  /** Copy only the messages the model sees now (from the latest compaction on), not the whole history. */
+  visibleOnly?: boolean
+}
+
 export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<Info[]>
   readonly listGlobal: (input?: GlobalListInput) => Effect.Effect<GlobalInfo[]>
@@ -426,7 +439,7 @@ export interface Interface {
     permission?: PermissionV1.Ruleset
     workspaceID?: WorkspaceV2.ID
   }) => Effect.Effect<Info>
-  readonly fork: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<Info, NotFound>
+  readonly fork: (input: ForkInput) => Effect.Effect<Info, NotFound>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void>
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
   readonly setTitle: (input: { sessionID: SessionID; title: string }) => Effect.Effect<void>
@@ -694,22 +707,29 @@ const layer: Layer.Layer<
       })
     })
 
-    const fork = Effect.fn("Session.fork")(function* (input: { sessionID: SessionID; messageID?: MessageID }) {
+    const fork = Effect.fn("Session.fork")(function* (input: ForkInput) {
       const ctx = yield* InstanceState.context
       const original = yield* get(input.sessionID)
-      const title = getForkedTitle(original.title)
       const session = yield* createNext({
         directory: ctx.directory,
         path: sessionPath(ctx.worktree, ctx.directory),
         workspaceID: original.workspaceID,
-        title,
-        metadata: structuredClone(original.metadata),
+        title: input.title ?? getForkedTitle(original.title),
+        metadata: input.metadata ?? (input.parentID ? undefined : structuredClone(original.metadata)),
+        parentID: input.parentID,
+        agent: input.agent,
+        permission: input.permission,
       })
       const msgs = yield* messages({ sessionID: input.sessionID })
       const idMap = new Map<string, MessageID>()
       const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
+      const copied = msgs.slice(0, target < 0 ? msgs.length : target)
+      // A long-lived session can hold months of history behind its latest compaction; the model
+      // never sees it, so a subagent fork starts at the oldest message the model still sees.
+      const visible = input.visibleOnly ? new Set(MessageV2.filterCompacted(copied.toReversed()).map((msg) => msg.info.id)) : undefined
+      const start = visible ? Math.max(0, copied.findIndex((msg) => visible.has(msg.info.id))) : 0
 
-      for (const msg of msgs.slice(0, target < 0 ? msgs.length : target)) {
+      for (const msg of copied.slice(start)) {
         const newID = MessageID.ascending()
         idMap.set(msg.info.id, newID)
 

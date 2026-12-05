@@ -11,10 +11,13 @@ import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "@/config/config"
 import { Provider } from "@/provider/provider"
-import { Effect, Exit, Schema, Scope } from "effect"
+import { Effect, Exit, Option, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
+import { InstanceState } from "@/effect/instance-state"
+import { TaskWorktree } from "./task-worktree"
+import path from "path"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -23,12 +26,27 @@ export interface TaskPromptOps {
 }
 
 const id = "task"
+/** `subagent_type: "fork"`: a background copy of the calling agent with its conversation so far. */
+export const FORK = "fork"
+/** The workflow tool's id; subagents are denied it the same way as `task`. */
+const WORKFLOW_TOOL_ID = "workflow"
 const BACKGROUND_DESCRIPTION = [
   "Background mode: background=true launches the subagent asynchronously and returns immediately.",
   "Foreground is the default; use it when you need the result before continuing.",
   "Use background only for independent work that can run while you continue elsewhere.",
   "You will be notified automatically when it finishes.",
-].join(" ")
+  "",
+  `Fork: subagent_type="${FORK}" starts a copy of you that inherits this conversation so far and your model, and always runs in the background.`,
+  "Use it for a side task that needs what you already know, so the prompt can be a short directive instead of a full briefing; its tool output stays out of your context and you get only its final report.",
+  "Use a fresh agent type instead when the task is self-contained or should not be anchored on your reasoning. A fork cannot start subagents of its own.",
+].join("\n")
+const FORK_DIRECTIVE = [
+  "<fork>",
+  "You are a fork: a copy of the agent above, started by it as a background subagent. The conversation above is context you inherited; nobody is watching this fork.",
+  "Do the task below directly with your tools. Do not start subagents or workflows.",
+  "When you finish, reply with a concise report (what you did, what you found, file paths). That reply is the only thing the parent agent sees.",
+  "</fork>",
+].join("\n")
 const BACKGROUND_STARTED = [
   "The task is working in the background. You will be notified automatically when it finishes.",
   "DO NOT sleep, poll for progress, ask the task for status, or duplicate this task's work — avoid working with the same files or topics it is using.",
@@ -58,6 +76,14 @@ const BaseParameterFields = {
     description:
       'Model variant (model-specific reasoning/effort preset, e.g. "high") for this invocation only. Takes priority over the parent turn\'s variant.',
   }),
+  isolation: Schema.optional(Schema.Literal("worktree")).annotate({
+    description:
+      'Set to "worktree" to run the subagent in a temporary git worktree on a new branch, so its file changes stay apart from your checkout. The result says where the changes are; a worktree with no changes is removed.',
+  }),
+  repo: Schema.optional(Schema.String).annotate({
+    description:
+      'With isolation "worktree": the git repository (or a directory inside it) to make the worktree from. Defaults to the session directory.',
+  }),
 }
 
 const BaseParameters = Schema.Struct(BaseParameterFields)
@@ -75,6 +101,7 @@ function renderOutput(input: {
   state: "running" | "completed" | "error"
   summary?: string
   text: string
+  worktree?: string
 }) {
   const tag = input.state === "error" ? "task_error" : "task_result"
   return [
@@ -83,6 +110,7 @@ function renderOutput(input: {
     `<${tag}>`,
     input.text,
     `</${tag}>`,
+    ...(input.worktree ? [input.worktree] : []),
     "</task>",
   ].join("\n")
 }
@@ -111,11 +139,20 @@ export const TaskTool = Tool.define(
       ctx: Tool.Context,
     ) {
       const cfg = yield* config.get()
-      const runInBackground = params.background === true
+      const forking = params.subagent_type === FORK
+      const runInBackground = params.background === true || forking
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
         return yield* Effect.fail(
-          new Error("Background subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true"),
+          new Error(
+            `${forking ? "A fork runs in the background, and background" : "Background"} subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`,
+          ),
         )
+      }
+      if (forking && (params.model !== undefined || params.variant !== undefined)) {
+        return yield* Effect.fail(new Error("A fork runs on your own model; drop `model` and `variant`."))
+      }
+      if (params.repo !== undefined && params.isolation !== "worktree") {
+        return yield* Effect.fail(new Error('`repo` only applies with isolation: "worktree".'))
       }
 
       const parent = yield* sessions.get(ctx.sessionID)
@@ -159,48 +196,89 @@ export const TaskTool = Tool.define(
         })
       }
 
-      const next = yield* agent.get(params.subagent_type)
-      if (!next) {
-        return yield* Effect.fail(new Error(`Unknown agent type: ${params.subagent_type} is not a valid agent type`))
-      }
-
       const session = params.task_id
         ? yield* sessions.get(SessionID.make(params.task_id)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined
-      const childPermission = deriveSubagentSessionPermission({
-        parentSessionPermission: parent.permission ?? [],
-        subagent: next,
-      })
+      // A fork runs as the calling agent; resuming one keeps the agent it was started with.
+      const agentName = forking ? (session?.agent ?? ctx.agent) : params.subagent_type
+      const next = yield* agent.get(agentName)
+      if (!next) {
+        return yield* Effect.fail(new Error(`Unknown agent type: ${agentName} is not a valid agent type`))
+      }
+
+      const childPermission = forking
+        ? (parent.permission ?? [])
+        : deriveSubagentSessionPermission({
+            parentSessionPermission: parent.permission ?? [],
+            subagent: next,
+          })
+      // A fork never delegates further. Other subagents may only when their agent allows it.
+      const delegation = [id, WORKFLOW_TOOL_ID].flatMap((permission) =>
+        !forking && next.permission.some((rule) => rule.permission === permission)
+          ? []
+          : [{ permission, pattern: "*" as const, action: "deny" as const }],
+      )
       const childToolDenies = [
-        ...(next.permission.some((rule) => rule.permission === "todowrite")
+        ...(forking || next.permission.some((rule) => rule.permission === "todowrite")
           ? []
           : [{ permission: "todowrite" as const, pattern: "*" as const, action: "deny" as const }]),
-        ...(next.permission.some((rule) => rule.permission === id)
+        ...delegation,
+        ...(forking
           ? []
-          : [{ permission: id, pattern: "*" as const, action: "deny" as const }]),
-        ...(cfg.experimental?.primary_tools?.map((permission) => ({
-          permission,
-          pattern: "*" as const,
-          action: "deny" as const,
-        })) ?? []),
+          : (cfg.experimental?.primary_tools?.map((permission) => ({
+              permission,
+              pattern: "*" as const,
+              action: "deny" as const,
+            })) ?? [])),
       ]
+      const permission = [
+        ...childPermission,
+        ...childToolDenies.filter(
+          (deny) =>
+            !childPermission.some(
+              (rule) =>
+                rule.permission === deny.permission && rule.pattern === deny.pattern && rule.action === deny.action,
+            ),
+        ),
+      ]
+
+      // Isolation: a new session gets its own worktree; a resumed one runs in the worktree it was
+      // started in, if it had one.
+      const worktree = session
+        ? Option.getOrUndefined(TaskWorktree.fromMetadata(session.metadata))
+        : params.isolation === "worktree"
+          ? yield* Effect.gen(function* () {
+              const here = yield* InstanceState.directory
+              return yield* TaskWorktree.create(params.repo ? path.resolve(here, params.repo) : here)
+            })
+          : undefined
+      const inChild = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        worktree ? TaskWorktree.within(worktree.workdir, effect) : effect
+
       const nextSession =
         session ??
-        (yield* sessions.create({
-          parentID: ctx.sessionID,
-          title: params.description + ` (@${next.name} subagent)`,
-          agent: next.name,
-          permission: [
-            ...childPermission,
-            ...childToolDenies.filter(
-              (deny) =>
-                !childPermission.some(
-                  (rule) =>
-                    rule.permission === deny.permission && rule.pattern === deny.pattern && rule.action === deny.action,
-                ),
-            ),
-          ],
-        }))
+        (forking
+          ? yield* inChild(
+              sessions.fork({
+                sessionID: ctx.sessionID,
+                messageID: ctx.messageID,
+                parentID: ctx.sessionID,
+                title: `${params.description} (fork)`,
+                agent: next.name,
+                permission,
+                metadata: worktree ? { worktree } : undefined,
+                visibleOnly: true,
+              }),
+            )
+          : yield* inChild(
+              sessions.create({
+                parentID: ctx.sessionID,
+                title: params.description + ` (@${next.name} subagent)`,
+                agent: next.name,
+                permission,
+                metadata: worktree ? { worktree } : undefined,
+              }),
+            ))
 
       const msg = yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
         Effect.provideService(Database.Service, database),
@@ -209,19 +287,18 @@ export const TaskTool = Tool.define(
       if (msg.info.role !== "assistant") return yield* Effect.fail(new Error("Not an assistant message"))
       const variant = msg.info.variant
 
-      const model = overrideModel?.ref ??
-        next.model ?? {
-          modelID: msg.info.modelID,
-          providerID: msg.info.providerID,
-        }
+      const parentModel = { modelID: msg.info.modelID, providerID: msg.info.providerID }
+      const model = forking ? parentModel : (overrideModel?.ref ?? next.model ?? parentModel)
       // Variants are model-specific, so the parent turn's variant only carries over when the
       // child inherits the parent's model; an overridden or configured model starts from its default.
-      const childVariant = params.variant ?? (overrideModel || next.model ? undefined : variant)
+      const childVariant = forking ? variant : (params.variant ?? (overrideModel || next.model ? undefined : variant))
       const metadata = {
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,
         model,
         ...(runInBackground ? { background: true } : {}),
+        ...(forking ? { fork: true } : {}),
+        ...(worktree ? { worktree: worktree.directory, branch: worktree.branch } : {}),
       }
 
       yield* ctx.metadata({
@@ -231,10 +308,17 @@ export const TaskTool = Tool.define(
 
       const ops = ctx.extra?.promptOps as TaskPromptOps
       if (!ops) return yield* Effect.fail(new Error("TaskTool requires promptOps in ctx.extra"))
+      const cancel = worktree
+        ? TaskWorktree.touching(worktree.workdir, ops.cancel(nextSession.id))
+        : ops.cancel(nextSession.id)
+      // Runs once the whole job (with any context added through task_id) has ended.
+      const settleWorktree = worktree ? TaskWorktree.finish(worktree) : Effect.succeed(undefined)
 
       const runTask = Effect.fn("TaskTool.runTask")(function* () {
-        const parts = yield* ops.resolvePromptParts(params.prompt)
-        const result = yield* ops.prompt({
+        const resolved = yield* ops.resolvePromptParts(params.prompt)
+        // The directive goes with the first prompt only; a resumed fork already has it.
+        const parts = forking && !session ? [{ type: "text" as const, text: FORK_DIRECTIVE }, ...resolved] : resolved
+        const result = yield* inChild(ops.prompt({
           messageID: MessageID.ascending(),
           sessionID: nextSession.id,
           model: {
@@ -244,7 +328,7 @@ export const TaskTool = Tool.define(
           variant: childVariant,
           agent: next.name,
           parts,
-        })
+        }))
         if (result.info.role === "assistant" && result.info.error) {
           const message =
             "message" in result.info.error.data && typeof result.info.error.data.message === "string"
@@ -263,6 +347,7 @@ export const TaskTool = Tool.define(
         state: "completed" | "error",
         text: string,
       ) {
+        const note = yield* settleWorktree
         const currentParent = yield* sessions.get(ctx.sessionID)
         yield* ops
           .prompt({
@@ -281,6 +366,7 @@ export const TaskTool = Tool.define(
                       ? `Background task completed: ${params.description}`
                       : `Background task failed: ${params.description}`,
                   text,
+                  worktree: note,
                 }),
               },
             ],
@@ -293,7 +379,7 @@ export const TaskTool = Tool.define(
           Effect.flatMap((result) => {
             if (result.info?.status === "completed") return inject("completed", result.info.output ?? "")
             if (result.info?.status === "error") return inject("error", result.info.error ?? "")
-            return Effect.void
+            return settleWorktree.pipe(Effect.asVoid)
           }),
           Effect.forkIn(scope, { startImmediately: true }),
         )
@@ -328,7 +414,7 @@ export const TaskTool = Tool.define(
           }),
           notify(nextSession.id),
         ]),
-        run: runTask().pipe(Effect.onInterrupt(() => ops.cancel(nextSession.id))),
+        run: runTask().pipe(Effect.onInterrupt(() => cancel)),
       })
 
       function backgroundResult() {
@@ -354,7 +440,6 @@ export const TaskTool = Tool.define(
       }
 
       const runCancel = yield* EffectBridge.make()
-      const cancel = ops.cancel(nextSession.id)
 
       function onAbort() {
         runCancel.fork(cancel)
@@ -371,18 +456,25 @@ export const TaskTool = Tool.define(
               background.waitForPromotion(nextSession.id),
             )
             if (result?.metadata?.background === true) return backgroundResult()
-            if (result?.status === "error") return yield* Effect.fail(new Error(result.error ?? "Task failed"))
+            const note = yield* settleWorktree
+            if (result?.status === "error")
+              return yield* Effect.fail(new Error([result.error ?? "Task failed", note].filter(Boolean).join("\n")))
             if (result?.status === "cancelled") return yield* Effect.fail(new Error("Task cancelled"))
             return {
               title: params.description,
               metadata,
-              output: renderOutput({ sessionID: nextSession.id, state: "completed", text: result?.output ?? "" }),
+              output: renderOutput({
+                sessionID: nextSession.id,
+                state: "completed",
+                text: result?.output ?? "",
+                worktree: note,
+              }),
             }
           }),
         (_, exit) =>
           Effect.gen(function* () {
             if (Exit.hasInterrupts(exit))
-              yield* Effect.all([cancel, background.cancel(nextSession.id)], { discard: true })
+              yield* Effect.all([cancel, background.cancel(nextSession.id), settleWorktree], { discard: true })
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {

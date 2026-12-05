@@ -16,7 +16,11 @@ import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 
-import { TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { FORK, TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { InstanceState } from "@/effect/instance-state"
+import { stat } from "fs/promises"
+import path from "path"
+import { $ } from "bun"
 import type { Tool } from "@/tool/tool"
 import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
@@ -620,6 +624,12 @@ describe("tool.task", () => {
         expect(child.permission).toEqual([
           {
             permission: "todowrite",
+            pattern: "*",
+            action: "deny",
+          },
+          // Allowed `task` explicitly, but not `workflow`, so it may delegate only through task.
+          {
+            permission: "workflow",
             pattern: "*",
             action: "deny",
           },
@@ -1262,4 +1272,186 @@ describe("tool.task", () => {
       expect((yield* jobs.get(grandchild.id))?.status).toBe("cancelled")
     }),
   )
+
+  describe("fork and worktree isolation", () => {
+    const toolContext = (input: { chat: Session.Info; assistant: SessionV1.Assistant; promptOps: TaskPromptOps }) => ({
+      sessionID: input.chat.id,
+      messageID: input.assistant.id,
+      agent: "build",
+      abort: new AbortController().signal,
+      extra: { promptOps: input.promptOps },
+      messages: [],
+      metadata: () => Effect.void,
+      ask: () => Effect.void,
+    })
+    const exists = (target: string) => Effect.promise(() => stat(target).then(() => true, () => false))
+
+    background.instance("a fork inherits the conversation, runs as the parent agent on its model and cannot delegate", () =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const jobs = yield* BackgroundJob.Service
+        const { chat, assistant } = yield* seed()
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: assistant.parentID,
+          sessionID: chat.id,
+          type: "text",
+          text: "earlier question from the person",
+        })
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const seen: SessionPrompt.PromptInput[] = []
+
+        const result = yield* def.execute(
+          { description: "side check", prompt: "check the cache key", subagent_type: FORK },
+          toolContext({ chat, assistant, promptOps: stubOps({ onPrompt: (input) => seen.push(input) }) }),
+        )
+        expect(result.metadata.fork).toBe(true)
+        expect(result.metadata.background).toBe(true)
+        expect(result.output).toContain(`state="running"`)
+        yield* jobs.wait({ id: result.metadata.sessionId })
+
+        const child = yield* sessions.get(result.metadata.sessionId)
+        expect(child.parentID).toBe(chat.id)
+        expect(child.agent).toBe("build")
+        expect(child.permission).toEqual(
+          expect.arrayContaining([
+            { permission: "task", pattern: "*", action: "deny" },
+            { permission: "workflow", pattern: "*", action: "deny" },
+          ]),
+        )
+        const copied = yield* sessions.messages({ sessionID: child.id })
+        expect(copied).toHaveLength(1)
+        expect(copied[0]?.info.role).toBe("user")
+        expect(copied[0]?.parts[0]?.type === "text" && copied[0].parts[0].text).toBe("earlier question from the person")
+
+        const dispatched = seen.find((input) => input.sessionID === child.id)
+        expect(dispatched?.agent).toBe("build")
+        expect(dispatched?.model).toEqual(ref)
+        expect(dispatched?.variant).toBe("xhigh")
+        expect(dispatched?.parts[0]?.type === "text" && dispatched.parts[0].text).toContain("<fork>")
+        expect(dispatched?.parts[1]?.type === "text" && dispatched.parts[1].text).toBe("check the cache key")
+      }),
+    )
+
+    it.instance("a fork needs background subagents enabled", () =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const { chat, assistant } = yield* seed()
+        const def = yield* (yield* TaskTool).init()
+        const exit = yield* def
+          .execute(
+            { description: "side check", prompt: "check", subagent_type: FORK },
+            toolContext({ chat, assistant, promptOps: stubOps() }),
+          )
+          .pipe(Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+        expect(yield* sessions.children(chat.id)).toHaveLength(0)
+      }),
+    )
+
+    background.instance("a fork rejects a model override", () =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const def = yield* (yield* TaskTool).init()
+        const exit = yield* def
+          .execute(
+            { description: "side check", prompt: "check", subagent_type: FORK, model: "test/other" },
+            toolContext({ chat, assistant, promptOps: stubOps() }),
+          )
+          .pipe(Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+      }),
+    )
+
+    it.instance(
+      "isolation runs the subagent in a temporary worktree and removes it when nothing changed",
+      () =>
+        Effect.gen(function* () {
+          const here = yield* InstanceState.directory
+          const { chat, assistant } = yield* seed()
+          const def = yield* (yield* TaskTool).init()
+          const dirs: string[] = []
+          const promptOps: TaskPromptOps = {
+            ...stubOps(),
+            prompt: (input) =>
+              Effect.gen(function* () {
+                dirs.push(yield* InstanceState.directory)
+                return reply(input, "looked, changed nothing")
+              }),
+          }
+
+          const result = yield* def.execute(
+            { description: "read only", prompt: "look around", subagent_type: "general", isolation: "worktree" },
+            toolContext({ chat, assistant, promptOps }),
+          )
+
+          expect(dirs).toHaveLength(1)
+          expect(dirs[0]).not.toBe(here)
+          expect(dirs[0]).toBe(result.metadata.worktree)
+          expect(result.output).toContain(`<worktree removed="true">`)
+          expect(yield* exists(dirs[0]!)).toBe(false)
+          const branches = yield* Effect.promise(() => $`git branch --list ${"opencode/task-*"}`.cwd(here).quiet().text())
+          expect(branches.trim()).toBe("")
+        }),
+      { git: true },
+    )
+
+    it.instance(
+      "isolation keeps a worktree with changes, reports it, and a resume runs there again",
+      () =>
+        Effect.gen(function* () {
+          const here = yield* InstanceState.directory
+          const sessions = yield* Session.Service
+          const { chat, assistant } = yield* seed()
+          const def = yield* (yield* TaskTool).init()
+          const dirs: string[] = []
+          const promptOps: TaskPromptOps = {
+            ...stubOps(),
+            prompt: (input) =>
+              Effect.gen(function* () {
+                const dir = yield* InstanceState.directory
+                dirs.push(dir)
+                yield* Effect.promise(() => Bun.write(path.join(dir, "fix.txt"), "fixed"))
+                return reply(input, "wrote fix.txt")
+              }),
+          }
+
+          const result = yield* def.execute(
+            { description: "write fix", prompt: "fix it", subagent_type: "general", isolation: "worktree" },
+            toolContext({ chat, assistant, promptOps }),
+          )
+          const worktree = result.metadata.worktree!
+          expect(result.output).toContain(`<worktree path="${worktree}" branch="${result.metadata.branch}"`)
+          expect(result.output).toContain(`uncommitted_files="1"`)
+          expect(yield* exists(path.join(worktree, "fix.txt"))).toBe(true)
+          expect(yield* exists(path.join(here, "fix.txt"))).toBe(false)
+          expect((yield* sessions.get(result.metadata.sessionId)).directory).toBe(worktree)
+
+          yield* def.execute(
+            { description: "write fix", prompt: "again", subagent_type: "general", task_id: result.metadata.sessionId },
+            toolContext({ chat, assistant, promptOps }),
+          )
+          expect(dirs).toEqual([worktree, worktree])
+
+          yield* Effect.promise(() => $`git worktree remove --force ${worktree}`.cwd(here).quiet())
+        }),
+      { git: true },
+    )
+
+    it.instance("isolation outside a git repository fails with a clear error", () =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const def = yield* (yield* TaskTool).init()
+        const exit = yield* def
+          .execute(
+            { description: "x", prompt: "x", subagent_type: "general", isolation: "worktree" },
+            toolContext({ chat, assistant, promptOps: stubOps() }),
+          )
+          .pipe(Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("needs a git repository")
+      }),
+    )
+  })
 })
