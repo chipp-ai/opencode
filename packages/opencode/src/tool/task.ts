@@ -78,7 +78,7 @@ const BaseParameterFields = {
   }),
   isolation: Schema.optional(Schema.Literal("worktree")).annotate({
     description:
-      'Set to "worktree" to run the subagent in a temporary git worktree on a new branch, so its file changes stay apart from your checkout. The result says where the changes are; a worktree with no changes is removed.',
+      'Set to "worktree" ONLY when the subagent will edit code inside a git repository, so its file changes stay apart from your checkout. Omit for read-only tasks or non-git directories. The result says where the changes are; a worktree with no changes is removed.',
   }),
   repo: Schema.optional(Schema.String).annotate({
     description:
@@ -115,6 +115,11 @@ function renderOutput(input: {
   ].join("\n")
 }
 
+function optionalText(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed ? trimmed : undefined
+}
+
 function parseModelOverride(model: string) {
   const pattern = model.trim()
   const slash = pattern.indexOf("/")
@@ -139,6 +144,11 @@ export const TaskTool = Tool.define(
       ctx: Tool.Context,
     ) {
       const cfg = yield* config.get()
+      // OpenAI/GPT tool calls frequently emit "" for unused optional string fields; treat blank as unset.
+      const modelParam = optionalText(params.model)
+      const variantParam = optionalText(params.variant)
+      const repoParam = optionalText(params.repo)
+      const taskIdParam = optionalText(params.task_id)
       const forking = params.subagent_type === FORK
       const runInBackground = params.background === true || forking
       if (runInBackground && !flags.experimentalBackgroundSubagents) {
@@ -148,10 +158,10 @@ export const TaskTool = Tool.define(
           ),
         )
       }
-      if (forking && (params.model !== undefined || params.variant !== undefined)) {
+      if (forking && (modelParam !== undefined || variantParam !== undefined)) {
         return yield* Effect.fail(new Error("A fork runs on your own model; drop `model` and `variant`."))
       }
-      if (params.repo !== undefined && params.isolation !== "worktree") {
+      if (repoParam !== undefined && params.isolation !== "worktree") {
         return yield* Effect.fail(new Error('`repo` only applies with isolation: "worktree".'))
       }
 
@@ -170,7 +180,7 @@ export const TaskTool = Tool.define(
         )
       }
 
-      const overrideModel = params.model === undefined ? undefined : yield* parseModelOverride(params.model)
+      const overrideModel = modelParam === undefined ? undefined : yield* parseModelOverride(modelParam)
       if (overrideModel) {
         yield* ctx.ask({
           permission: "model_override",
@@ -196,8 +206,8 @@ export const TaskTool = Tool.define(
         })
       }
 
-      const session = params.task_id
-        ? yield* sessions.get(SessionID.make(params.task_id)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+      const session = taskIdParam
+        ? yield* sessions.get(SessionID.make(taskIdParam)).pipe(Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined
       // A fork runs as the calling agent; resuming one keeps the agent it was started with.
       const agentName = forking ? (session?.agent ?? ctx.agent) : params.subagent_type
@@ -249,7 +259,7 @@ export const TaskTool = Tool.define(
         : params.isolation === "worktree"
           ? yield* Effect.gen(function* () {
               const here = yield* InstanceState.directory
-              return yield* TaskWorktree.create(params.repo ? path.resolve(here, params.repo) : here)
+              return yield* TaskWorktree.create(repoParam ? path.resolve(here, repoParam) : here)
             })
           : undefined
       const inChild = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -291,7 +301,7 @@ export const TaskTool = Tool.define(
       const model = forking ? parentModel : (overrideModel?.ref ?? next.model ?? parentModel)
       // Variants are model-specific, so the parent turn's variant only carries over when the
       // child inherits the parent's model; an overridden or configured model starts from its default.
-      const childVariant = forking ? variant : (params.variant ?? (overrideModel || next.model ? undefined : variant))
+      const childVariant = forking ? variant : (variantParam ?? (overrideModel || next.model ? undefined : variant))
       const metadata = {
         parentSessionId: ctx.sessionID,
         sessionId: nextSession.id,

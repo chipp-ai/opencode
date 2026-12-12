@@ -483,7 +483,9 @@ const layer = Layer.effect(
               add: [
                 {
                   name: "@opencode-ai/plugin",
-                  version: InstallationLocal ? undefined : InstallationVersion,
+                  // Custom fork/dev builds use 0.0.0-* versions that are not published on npm.
+                  version:
+                    InstallationLocal || InstallationVersion.startsWith("0.0.0-") ? undefined : InstallationVersion,
                 },
               ],
             })

@@ -314,7 +314,7 @@ exports[`tool parameters JSON Schema (wire shape) task 1`] = `
       "type": "string",
     },
     "isolation": {
-      "description": "Set to "worktree" to run the subagent in a temporary git worktree on a new branch, so its file changes stay apart from your checkout. The result says where the changes are; a worktree with no changes is removed.",
+      "description": "Set to "worktree" ONLY when the subagent will edit code inside a git repository, so its file changes stay apart from your checkout. Omit for read-only tasks or non-git directories. The result says where the changes are; a worktree with no changes is removed.",
       "enum": [
         "worktree",
       ],

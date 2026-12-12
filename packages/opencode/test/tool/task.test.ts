@@ -1453,5 +1453,26 @@ describe("tool.task", () => {
         if (Exit.isFailure(exit)) expect(Cause.pretty(exit.cause)).toContain("needs a git repository")
       }),
     )
+
+    it.instance("treats blank optional string fields (model, variant, repo, task_id) as omitted", () =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const def = yield* (yield* TaskTool).init()
+        const result = yield* def.execute(
+          {
+            description: "blank optional fields",
+            prompt: "summarize",
+            subagent_type: "general",
+            model: "",
+            variant: "   ",
+            repo: "",
+            task_id: "",
+            command: "",
+          },
+          toolContext({ chat, assistant, promptOps: stubOps() }),
+        )
+        expect(result.output).toContain('state="completed"')
+      }),
+    )
   })
 })

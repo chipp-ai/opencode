@@ -93,7 +93,9 @@ const layer = Layer.effectDiscard(
                   new ToolFailure({ message: `Subagent depth limit reached (${MAX_SUBAGENT_DEPTH}).` }),
                 )
 
-              const overrideModel = input.model === undefined ? undefined : yield* parseModelOverride(input.model)
+              const modelInput = input.model?.trim() || undefined
+              const variantInput = input.variant?.trim() || undefined
+              const overrideModel = modelInput === undefined ? undefined : yield* parseModelOverride(modelInput)
               if (overrideModel)
                 yield* permission
                   .assert({
@@ -136,7 +138,7 @@ const layer = Layer.effectDiscard(
               const result = yield* WorkflowAgentDispatch.run({
                 location: { directory: location.directory, workspaceID: location.workspaceID },
                 parentSessionID: context.sessionID,
-                model: input.variant && model ? { ...model, variant: ModelV2.VariantID.make(input.variant) } : model,
+                model: variantInput && model ? { ...model, variant: ModelV2.VariantID.make(variantInput) } : model,
                 persona: target.system ?? "",
                 permissions: target.permissions,
                 steps: target.steps,

@@ -102,4 +102,26 @@ describe("Ripgrep", () => {
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
   )
+
+  it.live("skips oversized JSON lines over 64 KiB instead of failing the search", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            fs.writeFile(path.join(tmp.path, "minified.json"), `{"a":"needle${"x".repeat(70_000)}"}\n`),
+          )
+          yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "normal.txt"), "needle in normal file\n"))
+
+          const matches = yield* (yield* Ripgrep.Service).grep({
+            cwd: tmp.path,
+            pattern: "needle",
+            limit: 10,
+          })
+
+          expect(matches.map((item) => item.entry.path)).toEqual([RelativePath.make("normal.txt")])
+        }),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
 })
