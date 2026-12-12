@@ -10,6 +10,7 @@ import { SessionProcessor } from "./processor"
 import { Agent } from "@/agent/agent"
 import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
+import { Todo } from "./todo"
 import { NotFoundError } from "@/storage/storage"
 
 import { Effect, Layer, Context } from "effect"
@@ -216,6 +217,7 @@ const layer = Layer.effect(
     const provider = yield* Provider.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
+    const todo = yield* Todo.Service
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
@@ -624,11 +626,42 @@ const layer = Layer.effect(
               agent: userMessage.agent,
               model: userMessage.model,
             })
+            const openTodos = (yield* todo.get(input.sessionID).pipe(Effect.catchCause(() => Effect.succeed([])))).filter(
+              (item) => item.status !== "completed" && item.status !== "cancelled",
+            )
+            const editedFiles: string[] = []
+            const seenFiles = new Set<string>()
+            for (let i = input.messages.length - 1; i >= 0 && editedFiles.length < 10; i--) {
+              const msg = input.messages[i]
+              if (msg.info.role !== "assistant") continue
+              for (let j = msg.parts.length - 1; j >= 0 && editedFiles.length < 10; j--) {
+                const part = msg.parts[j]
+                if (part.type !== "tool" || part.state.status !== "completed") continue
+                if (part.tool !== "edit" && part.tool !== "write" && part.tool !== "apply_patch") continue
+                const inp = part.state.input as Record<string, unknown>
+                const fp = typeof inp.filePath === "string" ? inp.filePath : typeof inp.path === "string" ? inp.path : ""
+                if (fp && !seenFiles.has(fp)) {
+                  seenFiles.add(fp)
+                  editedFiles.push(fp)
+                }
+              }
+            }
+            const stateBlocks = [
+              openTodos.length > 0
+                ? `<active-todos>\n${openTodos.map((t) => `- [${t.status}] (${t.priority}) ${t.content}`).join("\n")}\n</active-todos>`
+                : "",
+              editedFiles.length > 0
+                ? `<recently-edited-files>\n${editedFiles.map((f) => `- ${f}`).join("\n")}\n</recently-edited-files>`
+                : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n")
             const text =
               (input.overflow
                 ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
                 : "") +
-              "Continue if you have next steps: execute any remaining authorized tasks from the summary now before replying, and only stop to ask for clarification if you are genuinely blocked or unsure how to proceed."
+              "Continue if you have next steps: execute any remaining authorized tasks from the summary now before replying, and only stop to ask for clarification if you are genuinely blocked or unsure how to proceed." +
+              (stateBlocks ? `\n\n${stateBlocks}` : "")
             yield* session.updatePart({
               id: PartID.ascending(),
               messageID: continueMsg.id,
@@ -704,6 +737,7 @@ export const node = LayerNode.make({
     Provider.node,
     EventV2Bridge.node,
     RuntimeFlags.node,
+    Todo.node,
   ],
 })
 

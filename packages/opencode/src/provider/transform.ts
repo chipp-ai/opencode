@@ -355,13 +355,16 @@ function normalizeMessages(
   return msgs
 }
 
-function applyCaching(msgs: ModelMessage[], model: Provider.Model): ModelMessage[] {
+function applyCaching(msgs: ModelMessage[], model: Provider.Model, options?: Record<string, unknown>): ModelMessage[] {
   const system = msgs.filter((msg) => msg.role === "system").slice(0, 2)
   const final = msgs.filter((msg) => msg.role !== "system").slice(-2)
+  // Interactive gateway sessions often pause 10-45 minutes between messages; chipp-gateway
+  // forwards Anthropic ttl: "1h" verbatim, matching Claude Code's 1-hour ephemeral cache.
+  const useOneHourTtl = options?.cacheTtl === "1h" || model.providerID === "chipp-gateway"
 
   const providerOptions = {
     anthropic: {
-      cacheControl: { type: "ephemeral" },
+      cacheControl: useOneHourTtl ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" },
     },
     openrouter: {
       cacheControl: { type: "ephemeral" },
@@ -480,7 +483,7 @@ export function message(msgs: ModelMessage[], model: Provider.Model, options: Re
     model.api.npm !== "@ai-sdk/gateway" &&
     !usesAnthropicAutomaticCaching
   ) {
-    msgs = applyCaching(msgs, model)
+    msgs = applyCaching(msgs, model, options)
   }
 
   // Remap providerOptions keys from stored providerID to expected SDK key

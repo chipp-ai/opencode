@@ -27,7 +27,7 @@ import { McpOAuthCallback } from "./oauth-callback"
 import { McpAuth } from "./auth"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { TuiEvent } from "@/server/tui-event"
-import { Cause, Effect, Exit, Layer, Context, LogLevel, References, Schema, Stream } from "effect"
+import { Cause, Duration, Effect, Exit, Layer, Context, LogLevel, References, Schema, Stream } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
@@ -344,7 +344,7 @@ const layer = Layer.effect(
         )
       }
 
-      const transports: Array<{ name: string; transport: TransportWithAuth }> = [
+      const makeTransports = (): Array<{ name: string; transport: TransportWithAuth }> => [
         {
           name: "StreamableHTTP",
           transport: new StreamableHTTPClientTransport(url, {
@@ -363,57 +363,67 @@ const layer = Layer.effect(
       ]
 
       const connectTimeout = mcp.timeout ?? DEFAULT_TIMEOUT
+      // Bounded retry on transient non-auth connect errors (e.g. remote MCP restarting at VM boot).
+      // Skip retries when caller set a very short timeout (<= 1s) so timeout tests stay fast.
+      const maxAttempts = connectTimeout > 1_000 ? 3 : 1
       let lastStatus: Status | undefined
 
-      for (const { name, transport } of transports) {
-        const result = yield* connectTransport(transport, connectTimeout).pipe(
-          Effect.map((client) => ({ client, transportName: name })),
-          Effect.catch((error) => {
-            const lastError = error instanceof Error ? error : new Error(String(error))
-            // A 401 with an auth provider means the server refused the token even after the SDK refreshed it
-            // ("Server returned 401 after successful authentication"): only a new login helps, and connecting
-            // again would refresh in a loop. Adapted from upstream 3bc182ce54 (#67895).
-            const refusedAfterRefresh = !!authProvider && error instanceof StreamableHTTPError && error.code === 401
-            const isAuthError =
-              error instanceof UnauthorizedError ||
-              refusedAfterRefresh ||
-              (authProvider && lastError.message.includes("OAuth"))
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
+          yield* Effect.sleep(Duration.millis(1_000 * attempt))
+        }
+        for (const { name, transport } of makeTransports()) {
+          const result = yield* connectTransport(transport, connectTimeout).pipe(
+            Effect.map((client) => ({ client, transportName: name })),
+            Effect.catch((error) => {
+              const lastError = error instanceof Error ? error : new Error(String(error))
+              // A 401 with an auth provider means the server refused the token even after the SDK refreshed it
+              // ("Server returned 401 after successful authentication"): only a new login helps, and connecting
+              // again would refresh in a loop. Adapted from upstream 3bc182ce54 (#67895).
+              const refusedAfterRefresh = !!authProvider && error instanceof StreamableHTTPError && error.code === 401
+              const isAuthError =
+                error instanceof UnauthorizedError ||
+                refusedAfterRefresh ||
+                (authProvider && lastError.message.includes("OAuth"))
 
-            if (isAuthError) {
-              if (lastError.message.includes("registration") || lastError.message.includes("client_id")) {
-                lastStatus = {
-                  status: "needs_client_registration" as const,
-                  error: "Server does not support dynamic client registration. Please provide clientId in config.",
+              if (isAuthError) {
+                if (lastError.message.includes("registration") || lastError.message.includes("client_id")) {
+                  lastStatus = {
+                    status: "needs_client_registration" as const,
+                    error: "Server does not support dynamic client registration. Please provide clientId in config.",
+                  }
+                  return events
+                    .publish(TuiEvent.ToastShow, {
+                      title: "MCP Authentication Required",
+                      message: `Server "${key}" requires a pre-registered client ID. Add clientId to your config.`,
+                      variant: "warning",
+                      duration: 8000,
+                    })
+                    .pipe(Effect.ignore, Effect.as(undefined))
+                } else {
+                  pendingOAuthTransports.set(key, { transport })
+                  lastStatus = { status: "needs_auth" as const }
+                  return events
+                    .publish(TuiEvent.ToastShow, {
+                      title: "MCP Authentication Required",
+                      message: `Server "${key}" requires authentication. Run: opencode mcp auth ${key}`,
+                      variant: "warning",
+                      duration: 8000,
+                    })
+                    .pipe(Effect.ignore, Effect.as(undefined))
                 }
-                return events
-                  .publish(TuiEvent.ToastShow, {
-                    title: "MCP Authentication Required",
-                    message: `Server "${key}" requires a pre-registered client ID. Add clientId to your config.`,
-                    variant: "warning",
-                    duration: 8000,
-                  })
-                  .pipe(Effect.ignore, Effect.as(undefined))
-              } else {
-                pendingOAuthTransports.set(key, { transport })
-                lastStatus = { status: "needs_auth" as const }
-                return events
-                  .publish(TuiEvent.ToastShow, {
-                    title: "MCP Authentication Required",
-                    message: `Server "${key}" requires authentication. Run: opencode mcp auth ${key}`,
-                    variant: "warning",
-                    duration: 8000,
-                  })
-                  .pipe(Effect.ignore, Effect.as(undefined))
               }
-            }
 
-            lastStatus = { status: "failed" as const, error: lastError.message }
-            return Effect.void
-          }),
-        )
-        if (result) return { client: result.client, status: { status: "connected" } as Status }
-        // If this was an auth error, stop trying other transports
-        if (lastStatus?.status === "needs_auth" || lastStatus?.status === "needs_client_registration") break
+              lastStatus = { status: "failed" as const, error: lastError.message }
+              return Effect.void
+            }),
+          )
+          if (result) return { client: result.client, status: { status: "connected" } as Status }
+          // If this was an auth error, stop trying other transports and do not retry.
+          if (lastStatus?.status === "needs_auth" || lastStatus?.status === "needs_client_registration") {
+            return { client: undefined as MCPClient | undefined, status: lastStatus }
+          }
+        }
       }
 
       return {
