@@ -14,7 +14,7 @@ import { NotFoundError } from "@/storage/storage"
 
 import { Effect, Layer, Context } from "effect"
 import { InstanceState } from "@/effect/instance-state"
-import { isOverflow as overflow, usable } from "./overflow"
+import { count, isOverflow as overflow, trigger, usable } from "./overflow"
 import { CompactionGuard } from "./compaction-guard"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -169,6 +169,16 @@ export interface Interface {
     model: Provider.Model
   }) => Effect.Effect<boolean>
   readonly prune: (input: { sessionID: SessionID }) => Effect.Effect<void>
+  /**
+   * Microcompact old tool outputs right before a full automatic compaction would fire.
+   * Preserves prompt caches on normal turns while reclaiming stale tool-output bloat
+   * so full summarization is skipped whenever pruning brings context back under trigger.
+   */
+  readonly pruneBeforeCompact: (input: {
+    sessionID: SessionID
+    tokens: SessionV1.Assistant["tokens"]
+    model: Provider.Model
+  }) => Effect.Effect<{ pruned: boolean; tokensReclaimed: number }>
   /** May an AUTOMATIC compaction run now? Manual compactions never ask. */
   readonly guard: (input: {
     messages: readonly SessionV1.WithParts[]
@@ -337,6 +347,73 @@ const layer = Layer.effect(
         }
         yield* Effect.logInfo("pruned", { count: toPrune.length })
       }
+    })
+
+    const pruneBeforeCompact = Effect.fn("SessionCompaction.pruneBeforeCompact")(function* (input: {
+      sessionID: SessionID
+      tokens: SessionV1.Assistant["tokens"]
+      model: Provider.Model
+    }) {
+      const cfg = yield* config.get()
+      // Explicitly setting compaction.prune: false opts out; unset still allows
+      // on-demand pruning right before full compaction (zero cache impact on normal turns).
+      if (cfg.compaction?.prune === false) return { pruned: false, tokensReclaimed: 0 }
+
+      const msgs = yield* session
+        .messages({ sessionID: input.sessionID })
+        .pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.succeed(undefined)))
+      if (!msgs) return { pruned: false, tokensReclaimed: 0 }
+
+      let lastAssistantIndex = -1
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].info.role === "assistant") {
+          lastAssistantIndex = i
+          break
+        }
+      }
+
+      let total = 0
+      let reclaimed = 0
+      const toPrune: SessionV1.ToolPart[] = []
+
+      loop: for (let msgIndex = msgs.length - 1; msgIndex >= 0; msgIndex--) {
+        const msg = msgs[msgIndex]
+        if (msg.info.role === "assistant" && msg.info.summary) break loop
+        if (msgIndex === lastAssistantIndex) continue
+        for (let partIndex = msg.parts.length - 1; partIndex >= 0; partIndex--) {
+          const part = msg.parts[partIndex]
+          if (part.type !== "tool") continue
+          if (part.state.status !== "completed") continue
+          if (PRUNE_PROTECTED_TOOLS.includes(part.tool)) continue
+          if (part.state.time.compacted) break loop
+          const estimate = Token.estimate(part.state.output)
+          total += estimate
+          if (total <= PRUNE_PROTECT) continue
+          reclaimed += estimate
+          toPrune.push(part)
+        }
+      }
+
+      const at = trigger({ cfg, model: input.model, outputTokenMax: flags.outputTokenMax })
+      const current = count(input.tokens)
+      if (reclaimed < PRUNE_MINIMUM || current - reclaimed >= at) {
+        return { pruned: false, tokensReclaimed: 0 }
+      }
+
+      const now = Date.now()
+      for (const part of toPrune) {
+        if (part.state.status === "completed") {
+          part.state.time.compacted = now
+          yield* session.updatePart(part)
+        }
+      }
+      yield* Effect.logInfo("pruned before compact", {
+        count: toPrune.length,
+        tokensReclaimed: reclaimed,
+        current,
+        trigger: at,
+      })
+      return { pruned: true, tokensReclaimed: reclaimed }
     })
 
     const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: {
@@ -607,6 +684,7 @@ const layer = Layer.effect(
     return Service.of({
       isOverflow,
       prune,
+      pruneBeforeCompact,
       guard,
       process: processCompaction,
       create,

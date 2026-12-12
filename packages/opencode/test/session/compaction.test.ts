@@ -809,6 +809,122 @@ describe("session.compaction.prune", () => {
       }),
     ),
   )
+
+  it.live("pruneBeforeCompact reclaims stale tool outputs even when compaction.prune is unset", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const ssn = yield* SessionNs.Service
+          const compact = yield* SessionCompaction.Service
+          const info = yield* ssn.create({})
+          const ref = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") }
+          const model = createModel({ context: 400_000, output: 32_000 })
+
+          const u1 = yield* ssn.updateMessage({
+            id: MessageID.ascending(),
+            role: "user",
+            sessionID: info.id,
+            agent: "build",
+            model: ref,
+            time: { created: Date.now() },
+          })
+          // Old assistant step with 100K tokens of tool output
+          const a1: SessionV1.Assistant = {
+            id: MessageID.ascending(),
+            role: "assistant",
+            sessionID: info.id,
+            mode: "build",
+            agent: "build",
+            path: { cwd: dir, root: dir },
+            cost: 0,
+            tokens: { output: 0, input: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            modelID: ref.modelID,
+            providerID: ref.providerID,
+            parentID: u1.id,
+            time: { created: Date.now() },
+            finish: "tool-calls",
+          }
+          yield* ssn.updateMessage(a1)
+          yield* ssn.updatePart({
+            id: PartID.ascending(),
+            messageID: a1.id,
+            sessionID: info.id,
+            type: "tool",
+            callID: crypto.randomUUID(),
+            tool: "execute",
+            state: {
+              status: "completed",
+              input: {},
+              output: "x".repeat(400_000),
+              title: "old",
+              metadata: {},
+              time: { start: Date.now(), end: Date.now() },
+            },
+          })
+          // Recent protected assistant step (30K tokens <= PRUNE_PROTECT 40K) + latest assistant step
+          const a2: SessionV1.Assistant = {
+            ...a1,
+            id: MessageID.ascending(),
+            time: { created: Date.now() },
+          }
+          yield* ssn.updateMessage(a2)
+          yield* ssn.updatePart({
+            id: PartID.ascending(),
+            messageID: a2.id,
+            sessionID: info.id,
+            type: "tool",
+            callID: crypto.randomUUID(),
+            tool: "execute",
+            state: {
+              status: "completed",
+              input: {},
+              output: "y".repeat(120_000),
+              title: "recent",
+              metadata: {},
+              time: { start: Date.now(), end: Date.now() },
+            },
+          })
+          const a3: SessionV1.Assistant = {
+            ...a1,
+            id: MessageID.ascending(),
+            time: { created: Date.now() },
+            finish: "stop",
+          }
+          yield* ssn.updateMessage(a3)
+          yield* ssn.updatePart({
+            id: PartID.ascending(),
+            messageID: a3.id,
+            sessionID: info.id,
+            type: "tool",
+            callID: crypto.randomUUID(),
+            tool: "execute",
+            state: {
+              status: "completed",
+              input: {},
+              output: "z".repeat(4_000),
+              title: "latest",
+              metadata: {},
+              time: { start: Date.now(), end: Date.now() },
+            },
+          })
+
+          // Usable = 400k - 32k = 368k; current = 370k; reclaiming 100k brings it to 270k < 368k
+          const res = yield* compact.pruneBeforeCompact({
+            sessionID: info.id,
+            tokens: { total: 370_000, input: 10_000, output: 100, reasoning: 0, cache: { read: 359_900, write: 0 } },
+            model,
+          })
+          expect(res.pruned).toBe(true)
+          expect(res.tokensReclaimed).toBeGreaterThanOrEqual(SessionCompaction.PRUNE_MINIMUM)
+
+          const msgs = yield* ssn.messages({ sessionID: info.id })
+          const parts = msgs.flatMap((m) => m.parts).filter((p): p is SessionV1.ToolPart => p.type === "tool")
+          expect(parts[0]?.state.status === "completed" && parts[0].state.time.compacted).toBeTruthy()
+          expect(parts[1]?.state.status === "completed" && parts[1].state.time.compacted).toBeUndefined()
+          expect(parts[2]?.state.status === "completed" && parts[2].state.time.compacted).toBeUndefined()
+        }),
+    ),
+  )
 })
 
 describe("session.compaction.process", () => {

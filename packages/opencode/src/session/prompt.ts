@@ -1083,6 +1083,7 @@ const layer = Layer.effect(
         const ctx = yield* InstanceState.context
         let structured: unknown
         let step = 0
+        let prunedAtMessageID: MessageID | undefined
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         while (true) {
@@ -1161,11 +1162,22 @@ const layer = Layer.effect(
           if (
             lastFinished &&
             lastFinished.summary !== true &&
-            (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model })) &&
-            (yield* compaction.guard({ messages: msgs, model })).allow
+            lastFinished.id !== prunedAtMessageID &&
+            (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model }))
           ) {
-            yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
-            continue
+            const pruned = yield* compaction.pruneBeforeCompact({
+              sessionID,
+              tokens: lastFinished.tokens,
+              model,
+            })
+            if (pruned.pruned) {
+              prunedAtMessageID = lastFinished.id
+              continue
+            }
+            if ((yield* compaction.guard({ messages: msgs, model })).allow) {
+              yield* compaction.create({ sessionID, agent: lastUser.agent, model: lastUser.model, auto: true })
+              continue
+            }
           }
 
           const agent = yield* agents.get(lastUser.agent)
@@ -1319,6 +1331,17 @@ const layer = Layer.effect(
 
             if (result === "stop") return "break" as const
             if (result === "compact") {
+              if (handle.message.finish) {
+                const pruned = yield* compaction.pruneBeforeCompact({
+                  sessionID,
+                  tokens: handle.message.tokens,
+                  model,
+                })
+                if (pruned.pruned) {
+                  prunedAtMessageID = handle.message.id
+                  return "continue" as const
+                }
+              }
               const verdict = yield* compaction.guard({ messages: msgs, model, current: handle.message })
               if (verdict.allow) {
                 yield* compaction.create({
