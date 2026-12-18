@@ -72,6 +72,22 @@ describe("CompactionGuard.guard", () => {
     expect(later.allow).toBe(true)
   })
 
+  test("turns kept by the compaction sit after the summary but are not steps since it", () => {
+    const c = cfg({ min_steps_between: 2, floor_margin: 0.1, threshold: 0.5 })
+    const kept = [step(470_000), step(480_000)]
+    const summary = step(4_000, true)
+    const after = [step(310_000), step(490_000)]
+    // The order filterCompacted returns: summary, kept tail, then new steps.
+    expect(CompactionGuard.guard({ cfg: c, model: m, messages: [summary, ...kept, ...after] })).toEqual({ allow: true })
+    // Kept steps do not count toward min_steps_between either.
+    expect(CompactionGuard.guard({ cfg: c, model: m, messages: [summary, ...kept, after[0]] })).toEqual({
+      allow: false,
+      reason: "min_steps",
+      steps: 1,
+      required: 2,
+    })
+  })
+
   test("the current step counts toward min_steps_between", () => {
     const messages = [step(50_000, true), step(200_000)]
     const v = CompactionGuard.guard({
