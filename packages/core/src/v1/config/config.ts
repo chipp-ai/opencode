@@ -188,6 +188,29 @@ export const Info = Schema.Struct({
         description:
           "Loop guard. When the first step after a compaction already reads at least threshold x (1 - floor_margin) tokens, a compaction cannot make room, so automatic compaction is refused until the next manual one (default: no check)",
       }),
+      repeat_request: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "After an automatic compaction, repeat the person's last request word for word in the message that continues the work, so a long job keeps its exact instructions (default: false)",
+      }),
+      models: Schema.optional(
+        Schema.Record(
+          Schema.String,
+          Schema.Struct({
+            threshold: Schema.optional(
+              Schema.Number.check(Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(1)),
+            ),
+            min_steps_between: Schema.optional(NonNegativeInt),
+            floor_margin: Schema.optional(
+              Schema.Number.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThan(1)),
+            ),
+            preserve_recent_tokens: Schema.optional(NonNegativeInt),
+            repeat_request: Schema.optional(Schema.Boolean),
+          }),
+        ),
+      ).annotate({
+        description:
+          "Overrides of the keys above by model id. Values that suit a 1M window never compact a 64K one: the kept turns alone can exceed its trigger",
+      }),
     }),
   ),
   experimental: Schema.optional(
