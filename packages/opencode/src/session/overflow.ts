@@ -7,6 +7,16 @@ import type { MessageV2 } from "./message-v2"
 
 const COMPACTION_BUFFER = 20_000
 
+/**
+ * The compaction settings for one model: the global block with that model's
+ * `compaction.models` entry on top. Every reader of a threshold, guard or
+ * tail value goes through here, so they always agree for the running model.
+ */
+export function settings(input: { cfg: ConfigV1.Info; model: Provider.Model }) {
+  const { models, ...base } = input.cfg.compaction ?? {}
+  return { ...base, ...models?.[input.model.id] }
+}
+
 export function usable(input: { cfg: ConfigV1.Info; model: Provider.Model; outputTokenMax?: number }) {
   const context = input.model.limit.context
   if (context === 0) return 0
@@ -25,7 +35,7 @@ export function usable(input: { cfg: ConfigV1.Info; model: Provider.Model; outpu
  */
 export function trigger(input: { cfg: ConfigV1.Info; model: Provider.Model; outputTokenMax?: number }) {
   const room = usable(input)
-  const threshold = input.cfg.compaction?.threshold
+  const threshold = settings(input).threshold
   return threshold === undefined ? room : Math.floor(room * threshold)
 }
 

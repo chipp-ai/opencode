@@ -4,6 +4,7 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { Provider } from "@/provider/provider"
 import { CompactionGuard } from "@/session/compaction-guard"
 import { isOverflow, trigger } from "@/session/overflow"
+import { lastRequest } from "@/session/compaction"
 
 function model(context: number, output: number, input?: number): Provider.Model {
   return { id: "m", providerID: "p", name: "m", limit: { context, output, input } } as unknown as Provider.Model
@@ -150,5 +151,53 @@ describe("2026-10-26 compaction loop", () => {
     const c = cfg({ auto: true, threshold: 0.8, min_steps_between: 8, floor_margin: 0.5 })
     expect(simulate(c, full, 126_000, 2_000, 300)).toBe(0)
     expect(simulate(c, full, 126_000, 10_000, 300)).toBeGreaterThanOrEqual(3)
+  })
+})
+
+// Two sessions on a 64K model, 2026-12-17/18. Numbers are the recorded ones.
+describe("compaction.models: a 64K model beside a 1M one", () => {
+  const small = { ...model(65_536, 16_384), id: "small" } as Provider.Model
+  const base = { auto: true, threshold: 0.8, min_steps_between: 8, floor_margin: 0.5, preserve_recent_tokens: 40_000 }
+  const per = cfg({
+    ...base,
+    models: { small: { threshold: 1, min_steps_between: 2, floor_margin: 0.1, preserve_recent_tokens: 4_915 } },
+  })
+
+  test("a 32K floor (instructions and tools) no longer refuses every compaction", () => {
+    const messages = [step(50_600, true), step(32_446), step(40_000), step(49_200)]
+    expect(CompactionGuard.guard({ cfg: cfg({ ...base, min_steps_between: 2 }), model: small, messages })).toMatchObject({
+      allow: false,
+      reason: "floor",
+    })
+    expect(CompactionGuard.guard({ cfg: per, model: small, messages })).toEqual({ allow: true })
+  })
+
+  test("still refuses when a compaction makes no room, or right after one", () => {
+    expect(
+      CompactionGuard.guard({ cfg: per, model: small, messages: [step(50_600, true), step(48_081), step(48_600), step(49_200)] }),
+    ).toMatchObject({ allow: false, reason: "floor" })
+    expect(CompactionGuard.guard({ cfg: per, model: small, messages: [step(50_600, true), step(32_446)] })).toMatchObject({
+      allow: false,
+      reason: "min_steps",
+    })
+  })
+
+  test("trigger is 75% of the small window; the other model keeps the global value", () => {
+    expect(trigger({ cfg: per, model: small })).toBe(49_152)
+    expect(trigger({ cfg: per, model: model(1_000_000, 128_000) })).toBe(Math.floor(968_000 * 0.8))
+  })
+})
+
+describe("lastRequest", () => {
+  const user = (part: Record<string, unknown>) =>
+    ({ info: { role: "user" }, parts: [{ type: "text", ...part }] }) as unknown as SessionV1.WithParts
+
+  test("the typed request, then the copy an earlier compaction carried", () => {
+    const typed = user({ text: "never send mail" })
+    const synthetic = user({ text: "Continue", synthetic: true })
+    const carried = user({ text: "Continue", synthetic: true, metadata: { compaction_request: "never send mail" } })
+    expect(lastRequest([typed, synthetic])).toBe("never send mail")
+    expect(lastRequest([carried])).toBe("never send mail")
+    expect(lastRequest([synthetic])).toBeUndefined()
   })
 })

@@ -14,7 +14,7 @@ import { NotFoundError } from "@/storage/storage"
 
 import { Effect, Layer, Context } from "effect"
 import { InstanceState } from "@/effect/instance-state"
-import { isOverflow as overflow, usable } from "./overflow"
+import { isOverflow as overflow, settings, usable } from "./overflow"
 import { CompactionGuard } from "./compaction-guard"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -115,7 +115,7 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
 
 function preserveRecentBudget(input: { cfg: ConfigV1.Info; model: Provider.Model }) {
   return (
-    input.cfg.compaction?.preserve_recent_tokens ??
+    settings(input).preserve_recent_tokens ??
     Math.min(MAX_PRESERVE_RECENT_TOKENS, Math.max(MIN_PRESERVE_RECENT_TOKENS, Math.floor(usable(input) * 0.25)))
   )
 }
@@ -161,6 +161,32 @@ function splitTurn(input: {
     }
     return undefined
   })
+}
+
+/** Longest request repeated after a compaction, in characters. */
+const REPEAT_REQUEST_MAX_CHARS = 12_000
+
+/**
+ * The person's last request, word for word. Earlier compactions drop the
+ * original message from `messages`, so the continue message they wrote
+ * carries it on in its metadata.
+ */
+export function lastRequest(messages: readonly SessionV1.WithParts[]): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!
+    if (msg.info.role !== "user") continue
+    const texts = msg.parts.filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
+    const carried = texts.map((part) => part.metadata?.compaction_request).find((v) => typeof v === "string")
+    if (carried) return carried
+    const typed = texts
+      .filter((part) => !part.synthetic)
+      .map((part) => part.text.trim())
+      .filter(Boolean)
+      .join("\n\n")
+    if (typed)
+      return typed.length <= REPEAT_REQUEST_MAX_CHARS ? typed : `${typed.slice(0, REPEAT_REQUEST_MAX_CHARS)}\n[truncated]`
+  }
+  return undefined
 }
 
 export interface Interface {
@@ -547,11 +573,24 @@ const layer = Layer.effect(
               agent: userMessage.agent,
               model: userMessage.model,
             })
+            const request = settings({ cfg, model }).repeat_request ? lastRequest(history) : undefined
+            // Only blame attachments when there were some: a job whose tool
+            // results filled the window was told its files were too large.
+            const hadMedia = history.some((m) =>
+              m.parts.some(
+                (part) =>
+                  (part.type === "file" && MessageV2.isMedia(part.mime)) ||
+                  (part.type === "tool" && part.state.status === "completed" && !!part.state.attachments?.length),
+              ),
+            )
             const text =
-              (input.overflow
+              (input.overflow && hadMedia
                 ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
                 : "") +
-              "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
+              "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed." +
+              (request
+                ? `\n\nThe request you are working on, word for word. Steps the summary lists as done are done: do not repeat them.\n<request>\n${request}\n</request>`
+                : "")
             yield* session.updatePart({
               id: PartID.ascending(),
               messageID: continueMsg.id,
@@ -560,7 +599,7 @@ const layer = Layer.effect(
               // Internal marker for auto-compaction followups so provider plugins
               // can distinguish them from manual post-compaction user prompts.
               // This is not a stable plugin contract and may change or disappear.
-              metadata: { compaction_continue: true },
+              metadata: { compaction_continue: true, ...(request ? { compaction_request: request } : {}) },
               synthetic: true,
               text,
               time: {

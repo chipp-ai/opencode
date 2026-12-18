@@ -526,6 +526,14 @@ Every agent of a process got the same instruction files: `session/prompt.ts` cal
 - **Also on the private sibling fork:** the same commit is `b3a54229c0` on its `chipp/persistent-runtime` branch, released there as `chipp-v1.18.29-p18`.
 - **Where:** [`dev` branch history](https://github.com/chipp-ai/opencode/commits/dev), commit `b829eb3616`.
 
+### Compaction settings per model (`compaction.models`)
+
+The compaction guards were global and sized for 1M windows. On a 64K model beside an Opus default they never helped: 40K tokens of kept turns sat above the 39K trigger, so one session compacted from 50.6K to 48.1K and was refused from then on, and another grew to 64.0K and died with `context_length_exceeded`, because its 32K of instructions and tool schemas alone was over the `floor_margin` limit.
+
+- **What changed:** `compaction.models.<model id>` overrides `threshold`, `min_steps_between`, `floor_margin`, `preserve_recent_tokens` and `repeat_request` for that model (`session/overflow.ts` `settings()`, read by the trigger, the guard and the tail). Other models keep the global values. `repeat_request` puts the person's last request word for word in the message that continues the work, and carries it through later compactions: a scheduled job is one request, and a summary was the only copy of its rules.
+- **Also:** the continue message after an overflow blames attachments only when the conversation had some.
+- **Verified:** `test/session/compaction-guard.test.ts`, `test/session/compaction.test.ts`.
+
 ---
 
 Also referenced from the [README](./README.md#fork-changes).

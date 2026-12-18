@@ -1,7 +1,7 @@
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { Provider } from "@/provider/provider"
-import { count, trigger } from "./overflow"
+import { count, settings, trigger } from "./overflow"
 
 /**
  * Loop guards for automatic compaction. Pure: reads the session's messages,
@@ -45,8 +45,7 @@ export function guard(input: {
   /** A finished step not yet in `messages` (the one that asked to compact). */
   current?: Info
 }): Verdict {
-  const minSteps = input.cfg.compaction?.min_steps_between
-  const margin = input.cfg.compaction?.floor_margin
+  const { min_steps_between: minSteps, floor_margin: margin } = settings(input)
   if (minSteps === undefined && margin === undefined) return { allow: true }
 
   const all = input.current ? [...input.messages.filter((m) => m.id !== input.current!.id), input.current] : input.messages

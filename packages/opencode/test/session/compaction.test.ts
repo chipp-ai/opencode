@@ -1173,7 +1173,7 @@ describe("session.compaction.process", () => {
   )
 
   it.instance(
-    "falls back to overflow guidance when no replayable turn exists",
+    "continues without blaming attachments when no replayable turn exists",
     Effect.gen(function* () {
       const ssn = yield* SessionNs.Service
       const session = yield* ssn.create({})
@@ -1194,7 +1194,9 @@ describe("session.compaction.process", () => {
       expect(result).toBe("continue")
       expect(last?.info.role).toBe("user")
       if (last?.parts[0]?.type === "text") {
-        expect(last.parts[0].text).toContain("previous request exceeded the provider's size limit")
+        // No attachment in this conversation, so none is blamed.
+        expect(last.parts[0].text).toContain("Continue if you have next steps")
+        expect(last.parts[0].text).not.toContain("media attachments")
       }
     }),
   )
