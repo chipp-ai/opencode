@@ -49,18 +49,21 @@ export function guard(input: {
   if (minSteps === undefined && margin === undefined) return { allow: true }
 
   const all = input.current ? [...input.messages.filter((m) => m.id !== input.current!.id), input.current] : input.messages
-  let last = -1
-  for (let i = all.length - 1; i >= 0; i--) {
-    if (isCompactionSummary(all[i])) {
-      last = i
-      break
-    }
-  }
-  if (last === -1) return { allow: true }
+  // By id, not by place in the list: `filterCompacted` puts the turns the
+  // compaction kept AFTER its summary, so "what follows the summary" starts
+  // with steps that ran before it. Reading those as the floor gave the full
+  // pre-compaction size, and the guard then refused every later compaction
+  // (2026-12-18: floor read 47K, really 31K; the session ran past its 64K
+  // window). Message ids ascend with time.
+  const last = all.filter(isCompactionSummary).reduce<Info | undefined>((a, m) => (!a || m.id > a.id ? m : a), undefined)
+  if (!last) return { allow: true }
 
   const steps = all
-    .slice(last + 1)
-    .filter((m): m is SessionV1.Assistant => m.role === "assistant" && m.summary !== true && !!m.finish)
+    .filter(
+      (m): m is SessionV1.Assistant =>
+        m.role === "assistant" && m.summary !== true && !!m.finish && m.id > last.id,
+    )
+    .sort((a, b) => (a.id < b.id ? -1 : 1))
 
   if (minSteps !== undefined && steps.length < minSteps) {
     return { allow: false, reason: "min_steps", steps: steps.length, required: minSteps }
